@@ -59,7 +59,7 @@ jobs:
             curl -sf -u "$PACKAGECLOUD_TOKEN:" \
               -F "package[distro_version_id]=fedora/44" \
               -F "package[package_file]=@$rpm" \
-              https://packagecloud.io/api/v1/repos/FlossWare/main/packages.json
+              https://packagecloud.io/api/v1/repos/flossware/yum/packages.json
           done
 
       - uses: actions/upload-artifact@v4
