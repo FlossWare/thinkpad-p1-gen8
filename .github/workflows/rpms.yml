@@ -1,31 +1,25 @@
-name: rpms
+name: packages
 
-# FlossWare RPM pipeline: build in a clean Fedora container, sign with
-# the org-wide GPG key, publish to packagecloud.io. Zero fleet
+# FlossWare package pipeline: build RPM + DEB in clean containers,
+# publish to packagecloud.io (public repo flossware/yum). Zero fleet
 # resources; free for public repos.
 #
-# Org secrets required (FlossWare org -> Settings -> Actions):
-#   PACKAGECLOUD_TOKEN   - packagecloud.io API token
-#   GPG_PRIVATE_KEY      - org-wide FlossWare signing key (armored)
-#   GPG_PASSPHRASE       - its passphrase
+# GitHub secret required: PACKAGECLOUD_TOKEN (push token)
+# RPM signing: intentionally skipped (user, 2026-12-05).
 
 on:
   push:
-    tags: ["rpm-*"]
-    paths: ["rpm/**"]
+    branches: [rpm-pipeline]
   workflow_dispatch:
 
 jobs:
-  build:
+  rpm:
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
       - name: Install build deps
-        run: |
-          dnf -y install rpm-build rpm-sign createrepo_c curl git gnupg2
-
+        run: dnf -y install rpm-build createrepo_c curl git
       - uses: actions/checkout@v4
-
       - name: Build every spec
         run: |
           mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
@@ -35,34 +29,76 @@ jobs:
             rpmbuild -ba "$spec"
           done
           createrepo_c ~/rpmbuild/RPMS/x86_64
-          cp -r ~/rpmbuild/RPMS dist-rpms
-
-      - name: Sign RPMs (org-wide key)
-        if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          echo "$GPG_PRIVATE_KEY" | gpg2 --import
-          keyid=$(gpg2 --list-secret-keys --with-colons \
-            | awk -F: '/^fpr/ {print $10; exit}')
-          echo "%_gpg_name $keyid" > ~/.rpmmacros
-          rpmsign --addsign dist-rpms/x86_64/*.rpm
-
-      - name: Publish to packagecloud.io
-        if: ${{ secrets.PACKAGECLOUD_TOKEN != '' }}
+          mkdir -p dist && cp ~/rpmbuild/RPMS/x86_64/*.rpm dist/
+      - name: Publish RPMs to packagecloud
         env:
           PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
         run: |
-          # packagecloud REST push (no gem dependency in the container)
-          for rpm in dist-rpms/x86_64/*.rpm; do
+          for rpm in dist/*.rpm; do
+            echo "pushing $rpm"
             curl -sf -u "$PACKAGECLOUD_TOKEN:" \
               -F "package[distro_version_id]=fedora/44" \
               -F "package[package_file]=@$rpm" \
               https://packagecloud.io/api/v1/repos/flossware/yum/packages.json
           done
-
       - uses: actions/upload-artifact@v4
         with:
           name: rpms
-          path: dist-rpms/
+          path: dist/
+
+  deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build flossware-ollama-vulkan deb
+        run: |
+          VER=0.40.17
+          PKG=flossware-ollama-vulkan
+          D=deb/$PKG/$VER
+          mkdir -p $D/DEBIAN $D/usr/local/bin $D/usr/local/lib/ollama \
+                   $D/lib/systemd/system/ollama.service.d
+          curl -sfL "https://ollama.com/download/ollama-linux-amd64-$VER.tgz" \
+            -o /tmp/ollama.tgz
+          tar xzf /tmp/ollama.tgz -C /tmp
+          install -m 0755 /tmp/bin/ollama $D/usr/local/bin/ollama
+          cp -a /tmp/lib/ollama/* $D/usr/local/lib/ollama/
+          cp rpm/SOURCES/vulkan.conf rpm/SOURCES/models.conf \
+             rpm/SOURCES/local-binary.conf \
+             $D/lib/systemd/system/ollama.service.d/
+          cat > $D/DEBIAN/control <<EOF
+          Package: $PKG
+          Version: $VER
+          Architecture: amd64
+          Maintainer: Flossy <scot.floess@gmail.com>
+          Description: Ollama with the Vulkan backend, wired for the ThinkPad P1 Gen 8 Arc iGPU
+           Official Vulkan-backend Ollama under /usr/local with iGPU
+           systemd drop-ins (OLLAMA_VULKAN=1, OLLAMA_IGPU_ENABLE=1,
+           OLLAMA_MODELS=/var/lib/models/ollama).
+          Conflicts: ollama
+          EOF
+          cat > $D/DEBIAN/postinst <<'EOF'
+          #!/bin/sh
+          systemctl daemon-reload || true
+          EOF
+          chmod 0755 $D/DEBIAN/postinst
+          sed -i 's/^User=sfloess$/User=root/' \
+            $D/lib/systemd/system/ollama.service.d/local-binary.conf
+          mkdir -p dist
+          dpkg-deb --build $D dist/${PKG}_${VER}_amd64.deb
+      - name: Publish deb to packagecloud
+        env:
+          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+        run: |
+          for deb in dist/*.deb; do
+            for dv in debian/trixie ubuntu/noble; do
+              echo "pushing $deb as $dv"
+              curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+                -F "package[distro_version_id]=$dv" \
+                -F "package[package_file]=@$deb" \
+                https://packagecloud.io/api/v1/repos/flossware/yum/packages.json
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs
+          path: dist/
