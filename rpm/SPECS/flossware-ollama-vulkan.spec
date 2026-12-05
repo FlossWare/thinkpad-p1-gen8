@@ -7,7 +7,7 @@ License:        MIT
 URL:            https://github.com/FlossWare/thinkpad-p1-gen8
 # Official tarball build with the Vulkan backend (the distro ollama is
 # CUDA/ROCm-only and silently falls back to CPU on Intel iGPUs).
-Source0:        https://ollama.com/download/ollama-linux-amd64-%{version}.tgz
+Source0:        https://github.com/ollama/ollama/releases/download/v%{version}/ollama-linux-amd64.tar.zst
 Source1:        vulkan.conf
 Source2:        models.conf
 Source3:        local-binary.conf

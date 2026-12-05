@@ -57,9 +57,11 @@ jobs:
           D=deb/$PKG/$VER
           mkdir -p $D/DEBIAN $D/usr/local/bin $D/usr/local/lib/ollama \
                    $D/lib/systemd/system/ollama.service.d
-          curl -sfL "https://ollama.com/download/ollama-linux-amd64-$VER.tgz" \
-            -o /tmp/ollama.tgz
-          tar xzf /tmp/ollama.tgz -C /tmp
+          # straight from the ollama repo's release (exact asset, no
+          # URL guessing across versions)
+          gh release download "v$VER" --repo ollama/ollama \
+            --pattern "ollama-linux-amd64.tar.zst" --output /tmp/ollama.tar.zst
+          tar --zstd -xf /tmp/ollama.tar.zst -C /tmp
           install -m 0755 /tmp/bin/ollama $D/usr/local/bin/ollama
           cp -a /tmp/lib/ollama/* $D/usr/local/lib/ollama/
           cp rpm/SOURCES/vulkan.conf rpm/SOURCES/models.conf \
@@ -85,9 +87,10 @@ jobs:
             $D/lib/systemd/system/ollama.service.d/local-binary.conf
           mkdir -p dist
           dpkg-deb --build $D dist/${PKG}_${VER}_amd64.deb
-      - name: Publish deb to packagecloud
+      - name: Publish deb to packagecloud (flossware/apt)
         env:
           PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           for deb in dist/*.deb; do
             for dv in debian/trixie ubuntu/noble; do
@@ -95,7 +98,7 @@ jobs:
               curl -sf -u "$PACKAGECLOUD_TOKEN:" \
                 -F "package[distro_version_id]=$dv" \
                 -F "package[package_file]=@$deb" \
-                https://packagecloud.io/api/v1/repos/flossware/yum/packages.json
+                https://packagecloud.io/api/v1/repos/flossware/apt/packages.json
             done
           done
       - uses: actions/upload-artifact@v4
