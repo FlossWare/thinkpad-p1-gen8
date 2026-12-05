@@ -1,0 +1,47 @@
+name: upstream-check
+
+# Daily: compare rpm/OLLAMA_VERSION against ollama's latest release.
+# On a new upstream version, bump the file and push — the push
+# triggers the packages workflow (build + publish). Single source of
+# truth: rpm/OLLAMA_VERSION.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"   # daily, off the hour
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare and bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CURRENT=$(cat rpm/OLLAMA_VERSION)
+          LATEST=$(gh api repos/ollama/ollama/releases/latest \
+            --jq '.tag_name' | sed 's/^v//')
+          echo "packaged=$CURRENT upstream=$LATEST"
+          if [ "$CURRENT" = "$LATEST" ] || [ -z "$LATEST" ]; then
+            echo "up to date"; exit 0
+          fi
+          # optional stability gate: require the release to be >= 3
+          # days old before tracking it (skip hotfix churn)
+          PUBLISHED=$(gh api repos/ollama/ollama/releases/latest \
+            --jq '.published_at')
+          AGE=$(( ($(date +%s) - $(date -d "$PUBLISHED" +%s)) / 86400 ))
+          echo "release age: ${AGE}d"
+          if [ "$AGE" -lt 3 ]; then
+            echo "release too fresh; waiting"; exit 0
+          fi
+          echo "$LATEST" > rpm/OLLAMA_VERSION
+          git config user.name "flossware-ci"
+          git config user.email "ci@flossware.org"
+          git add rpm/OLLAMA_VERSION
+          git commit -m "Track ollama $LATEST (upstream-check)"
+          git push
