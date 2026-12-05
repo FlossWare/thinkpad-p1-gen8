@@ -18,7 +18,7 @@ jobs:
     container: fedora:latest
     steps:
       - name: Install build deps
-        run: dnf -y install rpm-build createrepo_c curl git
+        run: dnf -y install rpm-build createrepo_c curl git systemd-rpm-macros
       - uses: actions/checkout@v4
       - name: Build every spec
         run: |
