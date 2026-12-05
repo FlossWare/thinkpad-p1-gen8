@@ -12,6 +12,9 @@ Source1:        vulkan.conf
 Source2:        models.conf
 Source3:        local-binary.conf
 BuildArch:      x86_64
+# upstream prebuilt .so files carry build-machine runpaths —
+# ship verbatim, skip the rpath QA
+%global __brp_check_rpaths %{nil}
 Requires:       systemd
 Conflicts:      ollama
 
@@ -58,6 +61,6 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %{_unitdir}/ollama.service.d/local-binary.conf
 
 %changelog
-* Fri Dec 05 2026 Flossy <scot.floess@gmail.com> - 0.40.17-1
+* Sat Dec 05 2026 Flossy <scot.floess@gmail.com> - 0.40.17-1
 - First package: cements the 2026-12-05 manual /usr/local relocation
   (Vulkan iGPU serving on the P1 Gen 8) as a reproducible artifact.
