@@ -15,6 +15,7 @@ BuildArch:      x86_64
 # upstream prebuilt .so files carry build-machine runpaths —
 # ship verbatim, skip the rpath QA
 %global __brp_check_rpaths %{nil}
+%global debug_package %{nil}
 Requires:       systemd
 Conflicts:      ollama
 
