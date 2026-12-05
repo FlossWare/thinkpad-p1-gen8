@@ -25,6 +25,10 @@ jobs:
           mkdir -p ~/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
           cp rpm/SPECS/*.spec ~/rpmbuild/SPECS/
           cp rpm/SOURCES/* ~/rpmbuild/SOURCES/
+          # rpmbuild does NOT fetch URL sources itself — pre-download
+          # the ollama release tarball into SOURCES
+          curl -sfL "https://github.com/ollama/ollama/releases/download/v0.40.17/ollama-linux-amd64.tar.zst" \
+            -o ~/rpmbuild/SOURCES/ollama-linux-amd64.tar.zst
           for spec in ~/rpmbuild/SPECS/*.spec; do
             rpmbuild -ba "$spec"
           done
@@ -51,6 +55,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build flossware-ollama-vulkan deb
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VER=0.40.17
           PKG=flossware-ollama-vulkan
