@@ -1,0 +1,13 @@
+[Unit]
+Description=FlossWare ensemble GPU embedder (OpenVINO nomic, :8770)
+After=network.target
+[Service]
+User=sfloess
+EnvironmentFile=-/etc/flossware/embed.env
+Environment=ENSEMBLE_EMBED_BACKEND=openvino-gpu
+Environment=ENSEMBLE_EMBED_MODEL_DIR=/var/lib/models/embeddings/nomic-embed-text-v1.5
+ExecStart=/usr/bin/python3 /usr/lib/flossware/ensemble-embed.py
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target
