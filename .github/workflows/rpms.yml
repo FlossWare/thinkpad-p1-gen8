@@ -101,19 +101,25 @@ jobs:
           PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          # duplicate versions allowed: same-name packages are deleted
+          # first so a version always maps to its newest build
           for deb in dist/*.deb; do
+            name=$(basename "$deb")
+            id=$(curl -s -u "$PACKAGECLOUD_TOKEN:" \
+              "https://packagecloud.io/api/v1/repos/flossware/apt/packages.json?per_page=100" \
+              | tr ',' '\n' | grep -B1 "\"filename\":\"$name\"" \
+              | grep -o '"id":[0-9]*' | head -1 | grep -o '[0-9]*')
+            if [ -n "$id" ]; then
+              echo "deleting existing $name (id=$id)"
+              curl -s -X DELETE -u "$PACKAGECLOUD_TOKEN:" \
+                "https://packagecloud.io/api/v1/repos/flossware/apt/packages/$id.json" || true
+            fi
             for dv in debian/trixie ubuntu/noble; do
               echo "pushing $deb as $dv"
-              # idempotent: packagecloud rejects duplicate filename+distro
-              # — delete the existing one first, then push
-              curl -s -u "$PACKAGECLOUD_TOKEN:" \
-                "https://packagecloud.io/api/v1/repos/flossware/apt/packages.json?per_page=100" \
-                | grep -o ""id":[0-9]*" >/dev/null || true
               curl -sf -u "$PACKAGECLOUD_TOKEN:" \
                 -F "package[distro_version_id]=$dv" \
                 -F "package[package_file]=@$deb" \
-                https://packagecloud.io/api/v1/repos/flossware/apt/packages.json \
-                || echo "push failed (duplicate?) for $dv — continuing"
+                https://packagecloud.io/api/v1/repos/flossware/apt/packages.json
             done
           done
       - uses: actions/upload-artifact@v4
