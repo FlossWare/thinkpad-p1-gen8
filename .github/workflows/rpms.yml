@@ -96,6 +96,33 @@ jobs:
             $D/lib/systemd/system/ollama.service.d/local-binary.conf
           mkdir -p dist
           dpkg-deb --build $D dist/${PKG}_${VER}_amd64.deb
+          # ensemble-embed + ensemble-npu debs: vendored services +
+          # units (no binary download — pure python)
+          for svc in embed npu; do
+            S=deb/flossware-ensemble-$svc/1.0.0
+            mkdir -p $S/DEBIAN $S/usr/lib/flossware \
+                     $S/lib/systemd/system
+            cp rpm/SOURCES/ensemble-$svc.py $S/usr/lib/flossware/
+            [ -f rpm/SOURCES/ensemble_embed_lib.py ] && \
+              cp rpm/SOURCES/ensemble_embed_lib.py $S/usr/lib/flossware/
+            sed 's|/usr/lib/flossware/|/usr/lib/flossware/|' \
+              rpm/SOURCES/ensemble-$svc.service > \
+              $S/lib/systemd/system/ensemble-$svc.service
+            sed -i 's/^User=sfloess$/User=root/' \
+              $S/lib/systemd/system/ensemble-$svc.service
+            cat > $S/DEBIAN/control <<CTRL
+          Package: flossware-ensemble-$svc
+          Version: 1.0.0
+          Architecture: all
+          Maintainer: Flossy <scot.floess@gmail.com>
+          Description: Ensemble $svc service (see RPM spec for prerequisites)
+          Depends: python3
+          CTRL
+            printf '#!/bin/sh\nsystemctl daemon-reload || true\n' \
+              > $S/DEBIAN/postinst
+            chmod 0755 $S/DEBIAN/postinst
+            dpkg-deb --build $S dist/flossware-ensemble-${svc}_1.0.0_all.deb
+          done
       - name: Publish deb to packagecloud (flossware/apt)
         env:
           PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
