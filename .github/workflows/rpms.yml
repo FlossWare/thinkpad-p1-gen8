@@ -114,3 +114,40 @@ jobs:
         with:
           name: debs
           path: dist/
+
+  smoke-deb:
+    needs: deb
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install deb from packagecloud and verify it runs
+        env:
+          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+        run: |
+          curl -s https://packagecloud.io/install/repositories/flossware/apt/script.deb.sh | sudo bash
+          sudo apt-get install -y flossware-ollama-vulkan
+          dpkg -s flossware-ollama-vulkan | grep Status
+          test -x /usr/local/bin/ollama
+          systemctl is-active ollama
+          sleep 5
+          curl -sf http://127.0.0.1:11434/api/version
+
+  smoke-rpm:
+    needs: rpm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install RPM in a systemd Fedora container and verify it runs
+        run: |
+          sudo docker run --privileged --rm -d --name smoke \
+            --entrypoint /sbin/init fedora:latest
+          sleep 10
+          sudo docker exec smoke dnf -y install curl
+          sudo docker exec smoke curl -s \
+            https://packagecloud.io/install/repositories/flossware/yum/script.rpm.sh \
+            -o /tmp/repo.sh
+          sudo docker exec smoke bash /tmp/repo.sh
+          sudo docker exec smoke dnf -y install flossware-ollama-vulkan
+          sudo docker exec smoke rpm -q flossware-ollama-vulkan
+          sudo docker exec smoke test -x /usr/local/bin/ollama
+          sudo docker exec smoke systemctl is-active ollama
+          sleep 5
+          sudo docker exec smoke curl -sf http://127.0.0.1:11434/api/version
