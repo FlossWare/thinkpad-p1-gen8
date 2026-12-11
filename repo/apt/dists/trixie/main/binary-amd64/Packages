@@ -6,10 +6,10 @@ Depends: libvulkan1, mesa-vulkan-drivers, passwd
 Recommends: systemd
 Conflicts: ollama
 Filename: pool/main/f/flossware-ollama-vulkan/flossware-ollama-vulkan_0.40.17-2_amd64.deb
-Size: 24824008
-MD5sum: 8e2e9c487d650a0da02ec87836acf6fb
-SHA1: 2f06ebdd3682ed24d625d5516ff968cb4862e18e
-SHA256: de1fdc5b13d5fc96e3ece126937590b835db390c19e7328d543dfd213d9055a2
+Size: 24824028
+MD5sum: 2a03c3bc18fa691f8bbf13a84c625403
+SHA1: ae97f63d083a76d8f442366b3067970890818c52
+SHA256: 3646d972292a1a6f8b891c7d1d097fca7ff421c74719ada9632f800c6d5740fe
 Description: Ollama with the Vulkan backend, wired for the ThinkPad P1 Gen 8 Arc iGPU
  Official Vulkan-backend Ollama under /usr/local with a complete
  ollama.service unit (system user ollama) and iGPU systemd
