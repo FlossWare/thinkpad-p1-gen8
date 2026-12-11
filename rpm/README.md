@@ -37,20 +37,56 @@ by construction.
 
 ## Install
 
-Fedora:
+Two hosting channels serve the same artifacts: **GitHub Pages** (the
+primary — everything is published here first and failures elsewhere
+never block it) and **packagecloud.io** (best-effort secondary). Pick
+either; the package is identical.
+
+### Fedora (GitHub Pages repo)
+
 ```sh
-curl -s https://packagecloud.io/install/repositories/flossware/yum/script.rpm.sh | sudo bash
+sudo tee /etc/yum.repos.d/flossware.repo <<'EOF'
+[flossware]
+name=FlossWare (Vulkan Ollama for the ThinkPad P1 Gen 8)
+baseurl=https://flossware.github.io/thinkpad-p1-gen8/repo/yum/fedora/44/$basearch
+enabled=1
+gpgcheck=0
+EOF
 sudo dnf install flossware-ollama-vulkan
 ```
 
-Debian/Ubuntu:
+### Debian/Ubuntu (GitHub Pages repo)
+
 ```sh
+echo "deb [trusted=yes] https://flossware.github.io/thinkpad-p1-gen8/repo/apt trixie main" | \
+  sudo tee /etc/apt/sources.list.d/flossware.list
+sudo apt update && sudo apt install flossware-ollama-vulkan
+```
+
+(Use `noble` instead of `trixie` on Ubuntu 24.04.)
+
+**Trust note:** packages are currently served **unsigned** over HTTPS
+(`gpgcheck=0` / `[trusted=yes]`). GPG-signing the repo metadata is a
+planned follow-up; until then the transport is HTTPS to GitHub and the
+consumers are fleet machines.
+
+### packagecloud.io (secondary)
+
+```sh
+# Fedora:
+curl -s https://packagecloud.io/install/repositories/flossware/yum/script.rpm.sh | sudo bash
+sudo dnf install flossware-ollama-vulkan
+# Debian/Ubuntu:
 curl -s https://packagecloud.io/install/repositories/flossware/apt/script.deb.sh | sudo bash
 sudo apt install flossware-ollama-vulkan
 ```
 
-Both repos are public at packagecloud.io (`flossware/yum` for
-Fedora 44, `flossware/apt` for Debian trixie + Ubuntu noble).
+Packagecloud's free tier uses a monthly storage **high-watermark**;
+the old ~1 GB full-tree packages disabled account uploads for the
+rest of that cycle (found 2026-12-11) — the reason the GitHub channel
+is primary. Individual binaries are also attached to the
+[tagged GitHub Releases](https://github.com/FlossWare/thinkpad-p1-gen8/releases)
+(`pkg-<version>-2`) for direct download.
 
 ## Using the packages
 
@@ -120,28 +156,38 @@ merged):
   enable/start from postinst is what comes up — nothing is started
   by hand, so the assertions attribute to the unit, not a stray
   process)
-- **publish-deb → publish-rpm** (serialized, in that order — the
-  packagecloud quota is **account-wide**, and the apt repo holds the
-  ~1 GB old debs, so deb must prune+upload first to free space for
-  the rest): gated on the smoke jobs — an artifact reaches the public
-  repos only after passing them. Publish first deletes any existing
-  copy of the same filename (a version always maps to its newest
-  build) and prunes superseded versions of the package — storage
-  stays bounded to roughly one version. Deletes and uploads are
-  classified by HTTP status (transient failures retried,
-  deterministic failures abort); the API's per-package
-  `destroy_url` paths are used (responses carry no `id` field);
-  after upload the job re-lists the repo and verifies the artifact
-  actually landed. **Repair runbook:** if a publish job fails between
-  prune and upload, re-run that job on the same push/dispatch event —
-  `workflow_dispatch` deliberately cannot publish.
+- **publish-gh** (primary channel, must succeed): assembles the
+  consumer-facing repo trees — yum `repodata/` per distro version,
+  apt `dists/ + pool/` per suite (a pool shared by trixie and noble),
+  the `repo/MANIFEST` filename list the daily self-heal probes, and
+  any staged `repo/maven` m2 tree — then pushes them to the
+  **gh-pages branch** (served at
+  `https://flossware.github.io/thinkpad-p1-gen8/repo/...`) and
+  attaches the binaries to a tagged GitHub Release
+  (`pkg-<version>-2`). RPM/deb trees are current-only (wholesale
+  replacement keeps them bounded); the maven hook accumulates
+  (published without `--delete`).
+- **publish-pc-deb → publish-pc-rpm** (secondary channel:
+  packagecloud.io, best-effort with `continue-on-error`): runs after
+  the GitHub channel is verified, serialized deb → rpm because both
+  target one account-wide quota. Delete-then-push for the same
+  filename (a version always maps to its newest build), prune of
+  superseded versions, HTTP-classified retries, post-upload
+  verification. A failure marks the job red but **the run stays
+  green** — the GitHub copy is the guaranteed one. The 2026-12-11
+  discovery: packagecloud free-tier storage is a monthly
+  **high-watermark** (2 GB), and the old ~1 GB packages burned it for
+  the cycle — `{"plan":["Upgrade to add more packages!"]}` until the
+  monthly reset. The current-only pruned trees keep the account
+  comfortably inside the free tier going forward.
 - **publish gating**: runs only on push events and
   repository_dispatch — `workflow_dispatch` builds and smoke-tests
   but never publishes, so the pipeline can be exercised on any
   branch before anything reaches the public repos (docs-only pushes
   never trigger the workflow at all)
-- RPMs are unsigned (repo metadata is signed by packagecloud;
-  `repo_gpgcheck=1, gpgcheck=0` in the generated repo config)
+- Packages and repo metadata are unsigned at the moment (HTTPS
+  transport, `gpgcheck=0` / `[trusted=yes]` consumer configs);
+  GPG-signing is a documented follow-up
 
 `.github/workflows/upstream-check.yml`: daily (05:17 UTC) compares
 `rpm/OLLAMA_VERSION` against ollama's latest release. A release must
@@ -150,12 +196,12 @@ tracked, the version file is committed and pushed, and — because
 pushes made with the repository's `GITHUB_TOKEN` never trigger
 workflows — the check fires a `repository_dispatch` event
 (`upstream-bump`, retried in-job) that makes `rpms.yml` rebuild and
-publish. The up-to-date path also self-heals: it probes **both**
-packagecloud repos for the build the version file claims (deb in both
-distros, rpm in the yum repo) and re-dispatches a recovery rebuild if
-either is missing. Scheduled workflows and repository dispatches run
-from the default branch's copy of the workflow files, so this loop
-goes live when the packaging branch merges to `main`.
+publish. The up-to-date path also self-heals: it probes the GitHub
+Pages `repo/MANIFEST` (the primary channel) for the build the
+version file claims and re-dispatches a recovery rebuild if it is
+missing. Scheduled workflows and repository dispatches run from the
+default branch's copy of the workflow files, so this loop goes live
+when the packaging branch merges to `main`.
 
 ## Adding a package
 
@@ -164,6 +210,29 @@ goes live when the packaging branch merges to `main`.
 3. Push to `rpm-pipeline` — Actions builds, smoke-tests, and
    publishes everything (use `workflow_dispatch` on a branch to
    build + smoke-test without publishing)
+
+## Maven repository (`repo/maven/`)
+
+The gh-pages tree also hosts a plain **m2-layout Maven repository**
+at `https://flossware.github.io/thinkpad-p1-gen8/repo/maven`
+consumable anonymously:
+
+```xml
+<repository>
+  <id>flossware-pages</id>
+  <url>https://flossware.github.io/thinkpad-p1-gen8/repo/maven</url>
+</repository>
+```
+
+No artifacts are published there yet — a packaging job stages a full
+m2 tree (`groupId/artifactId/version/` with `.pom`, `.jar`, checksums,
+`maven-metadata.xml`, e.g. via
+`mvn deploy -DaltDeploymentRepository=...file://...`) into
+`repo/maven/`, and the same `publish-gh` job ships it. The maven tree
+**accumulates versions** (published without `--delete`, unlike the
+rpm/deb trees). GitHub Packages is deliberately not used: its Maven
+registry requires a token even for public reads. GPG-signing the
+metadata is a follow-up; HTTPS transport carries the trust for now.
 
 ## Secrets
 

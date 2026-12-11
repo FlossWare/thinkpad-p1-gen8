@@ -1,8 +1,14 @@
 name: packages
 
 # FlossWare package pipeline: build RPM + DEB in clean containers,
-# smoke-test the built artifacts, publish to packagecloud.io — strictly
-# in that order (publish needs the smoke jobs).
+# smoke-test the built artifacts, then publish to TWO channels:
+#   1. GitHub (primary, must succeed): repo trees on GitHub Pages
+#      (yum repodata + apt dists/pool, consumed directly by
+#      dnf/apt/maven) + binaries attached to a GitHub Release
+#   2. packagecloud.io (secondary, best-effort): failures are
+#      tolerated without failing the run (continue-on-error) —
+#      e.g. the free-tier storage high-watermark blocked uploads for
+#      the rest of Dec 2026, and the GitHub channel carried the load
 #
 # Triggers:
 #   push         on rpm-pipeline/main (paths below) — full run incl.
@@ -16,9 +22,12 @@ name: packages
 #   workflow_dispatch — build + smoke only, never publishes (safe way
 #                to exercise the pipeline on any chosen branch)
 #
-# GitHub secret required: PACKAGECLOUD_TOKEN (push token).
-# RPM signing intentionally skipped (repo metadata is signed by
-# packagecloud; generated repo config uses repo_gpgcheck=1 gpgcheck=0).
+# GitHub secret required: PACKAGECLOUD_TOKEN (push token, used by the
+# best-effort channel only).
+# RPM/DEB/artifact signing intentionally skipped for now — packages
+# are served over HTTPS with the consumer configs set gpgcheck=0 /
+# [trusted=yes]; GPG-signing the repo metadata is a documented
+# follow-up.
 
 on:
   push:
@@ -36,6 +45,10 @@ on:
 concurrency:
   group: packages-${{ (github.event_name == 'workflow_dispatch' && github.run_id) || 'publish' }}
   cancel-in-progress: false
+
+permissions:
+  contents: write   # Release assets + gh-pages branch push
+  pages: write      # enabling the Pages site (first run)
 
 jobs:
   rpm:
@@ -119,8 +132,6 @@ jobs:
           getent passwd ollama >/dev/null || \
             useradd -r -g render -d /var/lib/models/ollama \
               -s /usr/sbin/nologin ollama
-          # create the store on fresh installs; keep site-owned stores
-          # exactly as the admin set them (upgrades never re-own)
           if [ ! -d /var/lib/models/ollama ]; then
             mkdir -p /var/lib/models/ollama
             chown ollama:render /var/lib/models/ollama
@@ -130,12 +141,9 @@ jobs:
             systemctl daemon-reload || true
             if [ "$1" = configure ]; then
               if [ -z "$2" ]; then
-                # fresh install: enable + start
                 systemctl enable ollama 2>/dev/null || true
                 systemctl start ollama || true
               elif systemctl is-active --quiet ollama; then
-                # upgrade: restart the running service under the new
-                # binary so /api/version reflects this package
                 systemctl restart ollama || true
               fi
             fi
@@ -152,6 +160,7 @@ jobs:
           #!/bin/sh
           set -e
           if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
             systemctl disable ollama 2>/dev/null || true
           fi
           EOF
@@ -238,105 +247,124 @@ jobs:
           curl --retry 10 --retry-delay 2 --retry-connrefused \
             -sf http://127.0.0.1:11434/api/version
 
-  publish-rpm:
-    # runs AFTER publish-deb: the packagecloud quota is account-wide,
-    # so the apt repo must prune+upload (frees the old ~1 GB debs)
-    # before the yum repo can rely on headroom
-    needs: [rpm, smoke-rpm, publish-deb]
+  # ---------------- primary channel: GitHub ----------------
+  publish-gh:
+    needs: [rpm, smoke-rpm, deb, smoke-deb]
     if: github.event_name == 'push' || github.event_name == 'repository_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: rpms
           path: dist/
-      - name: Publish RPMs to packagecloud
-        env:
-          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: debs
+          path: dist/
+      - name: Assemble the repo trees (yum + apt, maven hook)
         run: |
           set -eu
-          PC=https://packagecloud.io/api/v1/repos/flossware/yum
-          # packagecloud API notes: objects carry no "id" — each object
-          # has a per-distro destroy_url path.
-          # Deletes: any 2xx/404 passes; 429/5xx/transport retried
-          # once; deterministic 4xx fail the step (a denied delete
-          # must block the upload, not silently no-op).
-          delete_one() {
-            local code=""
-            for attempt in 1 2; do
-              code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
-                -w '%{http_code}' -X DELETE \
-                "https://packagecloud.io$1") || true
-              case "$code" in
-                2??|404) return 0 ;;
-                429|5??|000) sleep 10 ;;
-                *) echo "DELETE $1 -> $code"; exit 1 ;;
-              esac
-            done
-            echo "DELETE $1 -> $code (retries exhausted)"; exit 1
-          }
-          # Uploads: same classification — never count-based retries
-          upload_one() {
-            local code="" n=0
-            while :; do
-              code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
-                -w '%{http_code}' \
-                -F "package[distro_version_id]=$1" \
-                -F "package[package_file]=@$2" \
-                "$PC/packages.json") || true
-              case "$code" in
-                2??) return 0 ;;
-                429|5??|000) n=$((n+1)); [ $n -lt 3 ] || { echo "upload -> $code (retries exhausted)"; exit 1; }; sleep 10 ;;
-                *) echo "upload -> $code"; exit 1 ;;
-              esac
-            done
-          }
-          for rpm in dist/*.rpm; do
-            name=$(basename "$rpm")
-            echo "publishing $name"
-            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
-              "$PC/packages.json?per_page=100") \
-              || { echo "listing fetch failed"; exit 1; }
-            n_pkg=$(jq 'length' <<<"$listing") \
-              || { echo "listing is not JSON"; exit 1; }
-            [ "$n_pkg" -lt 100 ] \
-              || { echo "listing hit the per_page cap — paginate before relying on prune"; exit 1; }
-            # replace-on-push: any existing copy of this exact filename
-            # goes first — a version always maps to its newest build
-            del_same=$(jq -r --arg n "$name" \
-              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing") \
-              || { echo "jq failed on listing"; exit 1; }
-            for url in $del_same; do
-              echo "  deleting existing $url"
-              delete_one "$url"
-            done
-            # bounded storage: prune every other version of this
-            # package BEFORE uploading — the first repair push must
-            # free the quota the old full-tree packages consumed.
-            # Repair runbook: if this job fails between prune and
-            # verified upload, re-run THIS job (same push/dispatch
-            # event); workflow_dispatch deliberately cannot publish.
-            del_old=$(jq -r --arg cur "$name" \
-              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan-")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing") \
-              || { echo "jq failed on listing"; exit 1; }
-            for url in $del_old; do
-              echo "  pruning superseded $url"
-              delete_one "$url"
-            done
-            upload_one "fedora/44" "$rpm"
-            # verify the upload actually landed (lost response /
-            # silent processing failures must not pass)
-            sleep 5
-            got=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
-              "$PC/packages.json?per_page=100" \
-              | jq --arg n "$name" '[.[] | select(.filename == $n)] | length')
-            [ "$got" -ge 1 ] || { echo "post-upload verify: $name not found in $PC"; exit 1; }
-            echo "  verified in repo"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq createrepo-c apt-utils rsync >/dev/null
+          tree=gh-pages-tree
+          # ---- yum: one live repo per distro version, current only
+          mkdir -p $tree/repo/yum/fedora/44/x86_64
+          cp dist/*.rpm $tree/repo/yum/fedora/44/x86_64/
+          (cd $tree/repo/yum/fedora/44/x86_64 && createrepo_c .)
+          # ---- apt: shared pool, per-suite indexes
+          mkdir -p $tree/repo/apt/pool/main/f/flossware-ollama-vulkan
+          cp dist/*.deb $tree/repo/apt/pool/main/f/flossware-ollama-vulkan/
+          for suite in trixie noble; do
+            mkdir -p $tree/repo/apt/dists/$suite/main/binary-amd64
+            ( cd $tree/repo/apt
+              dpkg-scanpackages --arch amd64 pool \
+                > dists/$suite/main/binary-amd64/Packages )
+            gzip -9k $tree/repo/apt/dists/$suite/main/binary-amd64/Packages
+            ( cd $tree/repo/apt/dists/$suite
+              apt-ftparchive \
+                -o APT::FTPArchive::Release::Suite="$suite" \
+                -o APT::FTPArchive::Release::Components="main" \
+                -o APT::FTPArchive::Release::Architectures="amd64" \
+                release . > Release )
           done
+          # ---- MANIFEST: what the upstream-check self-heal probes
+          {
+            for f in dist/*.rpm; do echo "yum/$(basename "$f")"; done
+            for f in dist/*.deb; do echo "apt/$(basename "$f")"; done
+          } > $tree/repo/MANIFEST
+          # ---- maven (future packaging jobs stage a full m2 tree in
+          #      repo/maven/; a maven tree accumulates versions, which
+          #      is why this is rsync WITHOUT --delete)
+          [ ! -d repo/maven ] || rsync -a repo/maven/ $tree/repo/maven/
+          echo "tree assembled:"; find $tree -type f | head -30
+      - name: Attach artifacts to a GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          VER=$(tr -d '[:space:]' < rpm/OLLAMA_VERSION)
+          rel="pkg-${VER}-2"
+          if ! gh release view "$rel" >/dev/null 2>&1; then
+            gh release create "$rel" \
+              --title "flossware-ollama-vulkan ${VER}-2" \
+              --notes "Automated build from the packages pipeline: ollama ${VER} with the Vulkan backend (CPU+Vulkan runners only). Install via the repo files in rpm/README.md, or download the artifacts directly." \
+              --target "$GITHUB_SHA"
+          fi
+          gh release upload "$rel" dist/*.rpm dist/*.deb --clobber
+      - name: Publish the repo trees to the gh-pages branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          VER=$(tr -d '[:space:]' < rpm/OLLAMA_VERSION)
+          cd gh-pages-tree
+          if git ls-remote --exit-code \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" \
+              gh-pages >/dev/null 2>&1; then
+            # read-modify-write: keep any accumulated maven tree,
+            # replace the rpm/deb trees wholesale (current-only)
+            git clone -q --depth 1 -b gh-pages \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" pages
+            rsync -a --delete repo/yum/ pages/repo/yum/
+            rsync -a --delete repo/apt/ pages/repo/apt/
+            [ ! -d repo/maven ] || rsync -a repo/maven/ pages/repo/maven/
+            rsync -a repo/MANIFEST pages/repo/MANIFEST
+            cd pages
+          else
+            mkdir pages
+            cp -a repo pages/
+            cd pages
+            git init -q -b gh-pages
+          fi
+          git config user.name flossware-ci
+          git config user.email ci@flossware.org
+          git add -A
+          git commit -q -m "Publish packages ${VER}-2" --allow-empty
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" gh-pages
+      - name: Ensure GitHub Pages serves the gh-pages branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if ! gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+            echo "enabling Pages on the gh-pages branch"
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pages" \
+              -f "source[branch]=gh-pages" -f "source[path]=/" --silent
+          else
+            echo "Pages already configured"
+          fi
 
-  publish-deb:
-    needs: [deb, smoke-deb]
+  # -------- secondary channel: packagecloud.io (best-effort) --------
+  publish-pc-deb:
+    # packagecloud failures are tolerated (continue-on-error): the
+    # GitHub channel in publish-gh is the guaranteed copy. Sequence:
+    # deb first, rpm after (both target the same account quota; when
+    # the free-tier high-watermark allows uploads again, the deb
+    # prune frees the old ~1 GB packages first)
+    needs: [deb, smoke-deb, publish-gh]
     if: github.event_name == 'push' || github.event_name == 'repository_dispatch'
+    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -373,8 +401,6 @@ jobs:
               || { echo "listing is not JSON"; exit 1; }
             [ "$n_pkg" -lt 100 ] \
               || { echo "listing hit the per_page cap — paginate before relying on prune"; exit 1; }
-            # replace-on-push: every existing copy of this exact
-            # filename (one destroy_url per distro_version)
             del_same=$(jq -r --arg n "$name" \
               '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing") \
               || { echo "jq failed on listing"; exit 1; }
@@ -382,11 +408,6 @@ jobs:
               echo "  deleting existing $url"
               delete_one "$url"
             done
-            # bounded storage: prune superseded versions BEFORE upload
-            # (quota is account-wide: this frees the ~1 GB the old
-            # 0.40.17 debs hold, unblocking the whole account).
-            # Repair runbook: on failure between prune and verified
-            # upload, re-run THIS job (same push/dispatch event).
             del_old=$(jq -r --arg cur "$name" \
               '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan_")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing") \
               || { echo "jq failed on listing"; exit 1; }
@@ -410,12 +431,85 @@ jobs:
                 esac
               done
             done
-            # verify BOTH distro copies landed
             sleep 5
             got=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
               "$PC/packages.json?per_page=100" \
               | jq --arg n "$name" '[.[] | select(.filename == $n)] | length')
             [ "$got" -ge 2 ] || { echo "post-upload verify: $name found $got/2 distro copies"; exit 1; }
-            echo "  verified in repo (both distros)"
+            echo "  verified in packagecloud (both distros)"
           done
 
+  publish-pc-rpm:
+    needs: [rpm, smoke-rpm, publish-pc-deb]
+    if: github.event_name == 'push' || github.event_name == 'repository_dispatch'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rpms
+          path: dist/
+      - name: Publish RPMs to packagecloud
+        env:
+          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+        run: |
+          set -eu
+          PC=https://packagecloud.io/api/v1/repos/flossware/yum
+          delete_one() {
+            local code=""
+            for attempt in 1 2; do
+              code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                -w '%{http_code}' -X DELETE \
+                "https://packagecloud.io$1") || true
+              case "$code" in
+                2??|404) return 0 ;;
+                429|5??|000) sleep 10 ;;
+                *) echo "DELETE $1 -> $code"; exit 1 ;;
+              esac
+            done
+            echo "DELETE $1 -> $code (retries exhausted)"; exit 1
+          }
+          for rpm in dist/*.rpm; do
+            name=$(basename "$rpm")
+            echo "publishing $name"
+            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100") \
+              || { echo "listing fetch failed"; exit 1; }
+            n_pkg=$(jq 'length' <<<"$listing") \
+              || { echo "listing is not JSON"; exit 1; }
+            [ "$n_pkg" -lt 100 ] \
+              || { echo "listing hit the per_page cap — paginate before relying on prune"; exit 1; }
+            del_same=$(jq -r --arg n "$name" \
+              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing") \
+              || { echo "jq failed on listing"; exit 1; }
+            for url in $del_same; do
+              echo "  deleting existing $url"
+              delete_one "$url"
+            done
+            del_old=$(jq -r --arg cur "$name" \
+              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan-")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing") \
+              || { echo "jq failed on listing"; exit 1; }
+            for url in $del_old; do
+              echo "  pruning superseded $url"
+              delete_one "$url"
+            done
+            code="" n=0
+            while :; do
+              code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                -w '%{http_code}' \
+                -F "package[distro_version_id]=fedora/44" \
+                -F "package[package_file]=@$rpm" \
+                "$PC/packages.json") || true
+              case "$code" in
+                2??) break ;;
+                429|5??|000) n=$((n+1)); [ $n -lt 3 ] || { echo "upload -> $code"; exit 1; }; sleep 10 ;;
+                *) echo "upload -> $code"; exit 1 ;;
+              esac
+            done
+            sleep 5
+            got=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100" \
+              | jq --arg n "$name" '[.[] | select(.filename == $n)] | length')
+            [ "$got" -ge 1 ] || { echo "post-upload verify: $name not found in $PC"; exit 1; }
+            echo "  verified in packagecloud"
+          done

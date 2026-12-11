@@ -7,10 +7,11 @@ name: upstream-check
 # is what makes rpms.yml rebuild and republish, not the push.
 # Single source of truth: rpm/OLLAMA_VERSION.
 #
-# The up-to-date path also self-heals: if packagecloud is missing the
-# build the version file claims (e.g. a publish job failed after a
-# dispatch was dropped), it re-dispatches so the packages pipeline
-# repairs itself without a human.
+# The up-to-date path also self-heals: it probes the GitHub Pages
+# MANIFEST (the primary hosting channel) for the build the version
+# file claims, and re-dispatches a recovery rebuild if it is missing —
+# e.g. after a dropped dispatch. packagecloud is best-effort secondary
+# and is not probed.
 #
 # NOTE: scheduled workflows and dispatches invoke the workflow files
 # from the DEFAULT BRANCH ONLY. Until this packaging work merges to
@@ -33,7 +34,6 @@ jobs:
       - name: Compare and bump
         env:
           GH_TOKEN: ${{ github.token }}
-          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
         run: |
           set -euo pipefail
           POST="https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches"
@@ -58,21 +58,18 @@ jobs:
           if [ "$CURRENT" = "$LATEST" ] || [ -z "$LATEST" ] || [ "$LATEST" = null ]; then
             echo "up to date"
             # self-heal: the version file says $CURRENT is built —
-            # does packagecloud actually have it? Probe BOTH repos
-            # (release/path conventions live in rpms.yml: deb is
-            # ${VER}-2, rpm carries ${VER}-2.fc44 — keep in sync)
-            expected_deb="flossware-ollama-vulkan_${CURRENT}-2_amd64.deb"
-            expected_rpm="flossware-ollama-vulkan-${CURRENT}-2.fc44.x86_64.rpm"
-            got_deb=0
-            got_deb=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
-              "https://packagecloud.io/api/v1/repos/flossware/apt/packages.json?per_page=100" \
-              | jq --arg n "$expected_deb" '[.[] | select(.filename == $n)] | length') || got_deb=0
-            got_rpm=0
-            got_rpm=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
-              "https://packagecloud.io/api/v1/repos/flossware/yum/packages.json?per_page=100" \
-              | jq --arg n "$expected_rpm" '[.[] | select(.filename == $n)] | length') || got_rpm=0
-            if [ "$got_deb" -lt 2 ] || [ "$got_rpm" -lt 1 ]; then
-              echo "packagecloud incomplete: deb ${got_deb}/2, rpm ${got_rpm}/1 — dispatching recovery rebuild"
+            # does the PRIMARY (GitHub Pages) repo actually have it?
+            # The MANIFEST written by publish-gh lists the published
+            # filenames. packagecloud is best-effort and NOT probed.
+            manifest=$(curl -sf \
+              "https://flossware.github.io/thinkpad-p1-gen8/repo/MANIFEST") || manifest=""
+            expected_deb="apt/flossware-ollama-vulkan_${CURRENT}-2_amd64.deb"
+            expected_rpm="yum/flossware-ollama-vulkan-${CURRENT}-2.fc44.x86_64.rpm"
+            have_deb=0; have_rpm=0
+            grep -q "^${expected_deb}$" <<<"$manifest" && have_deb=1 || true
+            grep -q "^${expected_rpm}$" <<<"$manifest" && have_rpm=1 || true
+            if [ "$have_deb" -ne 1 ] || [ "$have_rpm" -ne 1 ]; then
+              echo "GitHub Pages repo incomplete (deb=$have_deb rpm=$have_rpm) — dispatching recovery rebuild"
               dispatch
             fi
             exit 0
