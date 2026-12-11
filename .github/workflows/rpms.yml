@@ -391,6 +391,29 @@ jobs:
             done
             echo "DELETE $1 -> $code (retries exhausted)"; exit 1
           }
+          # retention: keep only the newest KEEP versions of this
+          # package per distro_version (applies uniformly to rpm, deb,
+          # and future java/maven packages — grouping is by package
+          # name, ordering by upload time). Runs AFTER a verified
+          # upload so a failed upload can never empty the repo.
+          KEEP=3
+          keep_newest() { # $1 = package-name prefix
+            local fresh="" urls=""
+            fresh=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100") \
+              || { echo "prune listing fetch failed — skipping retention"; return 0; }
+            urls=$(jq -r --arg prefix "$1" --argjson keep "$KEEP" \
+              '[.[] | select(.filename != null and (.name != null) and (.filename | startswith($prefix)))]
+               | sort_by(.created_at)
+               | group_by([.distro_version, .name])[]
+               | if length > $keep then .[0:length - $keep][] else empty end
+               | .destroy_url? // empty' <<<"$fresh") \
+              || { echo "prune jq parse failed — skipping retention"; return 0; }
+            for url in $urls; do
+              echo "  retention: deleting $url"
+              delete_one "$url"
+            done
+          }
           for deb in dist/*.deb; do
             name=$(basename "$deb")
             echo "publishing $name"
@@ -401,18 +424,13 @@ jobs:
               || { echo "listing is not JSON"; exit 1; }
             [ "$n_pkg" -lt 100 ] \
               || { echo "listing hit the per_page cap — paginate before relying on prune"; exit 1; }
+            # replace-on-push: any existing copy of this exact filename
+            # goes first (a version always maps to its newest build)
             del_same=$(jq -r --arg n "$name" \
               '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing") \
               || { echo "jq failed on listing"; exit 1; }
             for url in $del_same; do
               echo "  deleting existing $url"
-              delete_one "$url"
-            done
-            del_old=$(jq -r --arg cur "$name" \
-              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan_")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing") \
-              || { echo "jq failed on listing"; exit 1; }
-            for url in $del_old; do
-              echo "  pruning superseded $url"
               delete_one "$url"
             done
             for dv in debian/trixie ubuntu/noble; do
@@ -437,6 +455,7 @@ jobs:
               | jq --arg n "$name" '[.[] | select(.filename == $n)] | length')
             [ "$got" -ge 2 ] || { echo "post-upload verify: $name found $got/2 distro copies"; exit 1; }
             echo "  verified in packagecloud (both distros)"
+            keep_newest "flossware-ollama-vulkan_"
           done
 
   publish-pc-rpm:
@@ -469,6 +488,28 @@ jobs:
             done
             echo "DELETE $1 -> $code (retries exhausted)"; exit 1
           }
+          # retention: keep only the newest KEEP versions of this
+          # package per distro_version (uniform across rpm/deb/java —
+          # group by package name, order by upload time). Runs AFTER a
+          # verified upload so a failed upload never empties the repo.
+          KEEP=3
+          keep_newest() { # $1 = package-name prefix
+            local fresh="" urls=""
+            fresh=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100") \
+              || { echo "prune listing fetch failed — skipping retention"; return 0; }
+            urls=$(jq -r --arg prefix "$1" --argjson keep "$KEEP" \
+              '[.[] | select(.filename != null and (.name != null) and (.filename | startswith($prefix)))]
+               | sort_by(.created_at)
+               | group_by([.distro_version, .name])[]
+               | if length > $keep then .[0:length - $keep][] else empty end
+               | .destroy_url? // empty' <<<"$fresh") \
+              || { echo "prune jq parse failed — skipping retention"; return 0; }
+            for url in $urls; do
+              echo "  retention: deleting $url"
+              delete_one "$url"
+            done
+          }
           for rpm in dist/*.rpm; do
             name=$(basename "$rpm")
             echo "publishing $name"
@@ -484,13 +525,6 @@ jobs:
               || { echo "jq failed on listing"; exit 1; }
             for url in $del_same; do
               echo "  deleting existing $url"
-              delete_one "$url"
-            done
-            del_old=$(jq -r --arg cur "$name" \
-              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan-")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing") \
-              || { echo "jq failed on listing"; exit 1; }
-            for url in $del_old; do
-              echo "  pruning superseded $url"
               delete_one "$url"
             done
             code="" n=0
@@ -512,4 +546,5 @@ jobs:
               | jq --arg n "$name" '[.[] | select(.filename == $n)] | length')
             [ "$got" -ge 1 ] || { echo "post-upload verify: $name not found in $PC"; exit 1; }
             echo "  verified in packagecloud"
+            keep_newest "flossware-ollama-vulkan-"
           done

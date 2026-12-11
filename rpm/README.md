@@ -171,15 +171,20 @@ merged):
   packagecloud.io, best-effort with `continue-on-error`): runs after
   the GitHub channel is verified, serialized deb → rpm because both
   target one account-wide quota. Delete-then-push for the same
-  filename (a version always maps to its newest build), prune of
-  superseded versions, HTTP-classified retries, post-upload
-  verification. A failure marks the job red but **the run stays
-  green** — the GitHub copy is the guaranteed one. The 2026-12-11
-  discovery: packagecloud free-tier storage is a monthly
-  **high-watermark** (2 GB), and the old ~1 GB packages burned it for
-  the cycle — `{"plan":["Upgrade to add more packages!"]}` until the
-  monthly reset. The current-only pruned trees keep the account
-  comfortably inside the free tier going forward.
+  filename (a version always maps to its newest build),
+  HTTP-classified retries, post-upload verification. A failure marks
+  the job red but **the run stays green** — the GitHub copy is the
+  guaranteed one. **Retention:** after a *verified* upload, each repo
+  keeps the **newest 3 versions** of every package per distro (grouped
+  by package name, ordered by upload time — uniform across rpm/deb
+  and future java/maven packages; `KEEP` in the workflow). Because
+  the deletions run after the upload, a failed upload never leaves a
+  repo thinner than before. The 2026-12-11 discovery: packagecloud
+  free-tier storage is a monthly **high-watermark** (2 GB), and the
+  old ~1 GB packages burned it for the cycle —
+  `{"plan":["Upgrade to add more packages!"]}` until the monthly
+  reset. At ~24 MB per artifact, keep-3 stays comfortably inside the
+  free tier.
 - **publish gating**: runs only on push events and
   repository_dispatch — `workflow_dispatch` builds and smoke-tests
   but never publishes, so the pipeline can be exercised on any
@@ -252,7 +257,8 @@ lives in the fleet secrets layout (never in this repo).
 - RPM validates changelog weekdays (Dec 5 2026 = Saturday)
 - `fedora:latest` drifts — pin the container to the publish target
 - GitHub scheduled workflows run from the default branch only
-- packagecloud free-tier storage is small (~1 GB): ship the minimal
-  runner set (CPU+Vulkan) and prune superseded versions on publish —
-  two distro copies of the full ~1.2 GB tree exhausted the quota
-  (2026-12-10)
+- packagecloud free-tier storage is a 2 GB monthly high-watermark
+  (deletions do NOT refund the current cycle): ship the minimal runner
+  set (CPU+Vulkan) and cap retention (newest 3 per package) — two
+  distro copies of the full ~1.2 GB tree exhausted the quota
+  (2026-12-10/11)
