@@ -1,0 +1,90 @@
+name: upstream-check
+
+# Daily: compare rpm/OLLAMA_VERSION against ollama's latest release.
+# On a new upstream version: bump the file, commit, push — and fire a
+# repository_dispatch ("upstream-bump"). Pushes made with the
+# repository's GITHUB_TOKEN never trigger workflows, so THE DISPATCH
+# is what makes rpms.yml rebuild and republish, not the push.
+# Single source of truth: rpm/OLLAMA_VERSION.
+#
+# The up-to-date path also self-heals: it probes the GitHub Pages
+# MANIFEST (the primary hosting channel) for the build the version
+# file claims, and re-dispatches a recovery rebuild if it is missing —
+# e.g. after a dropped dispatch. packagecloud is best-effort secondary
+# and is not probed.
+#
+# NOTE: scheduled workflows and dispatches invoke the workflow files
+# from the DEFAULT BRANCH ONLY. Until this packaging work merges to
+# main, this check is dormant — a merge-time property.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"   # daily, off the hour
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare and bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          POST="https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches"
+          dispatch() {
+            # retried: a dropped dispatch stalls the unattended loop
+            # until a human notices, and nothing else re-fires it
+            n=0
+            until curl -sf -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "$POST" -d '{"event_type":"upstream-bump"}'; do
+              n=$((n+1)); [ $n -lt 3 ] || { echo "dispatch POST failed"; exit 1; }
+              sleep 10
+            done
+          }
+          # one fetch reused for both tag and publish date
+          rel=$(gh api repos/ollama/ollama/releases/latest)
+          CURRENT=$(tr -d '[:space:]' < rpm/OLLAMA_VERSION)
+          LATEST=$(jq -r '.tag_name' <<<"$rel" | sed 's/^v//')
+          PUBLISHED=$(jq -r '.published_at' <<<"$rel")
+          echo "packaged=$CURRENT upstream=$LATEST"
+          if [ "$CURRENT" = "$LATEST" ] || [ -z "$LATEST" ] || [ "$LATEST" = null ]; then
+            echo "up to date"
+            # self-heal: the version file says $CURRENT is built —
+            # does the PRIMARY (GitHub Pages) repo actually have it?
+            # The MANIFEST written by publish-gh lists the published
+            # filenames. packagecloud is best-effort and NOT probed.
+            manifest=$(curl -sf \
+              "https://flossware.github.io/thinkpad-p1-gen8/repo/MANIFEST") || manifest=""
+            expected_deb="apt/flossware-ollama-vulkan_${CURRENT}-2_amd64.deb"
+            expected_rpm="yum/flossware-ollama-vulkan-${CURRENT}-2.fc44.x86_64.rpm"
+            have_deb=0; have_rpm=0
+            grep -q "^${expected_deb}$" <<<"$manifest" && have_deb=1 || true
+            grep -q "^${expected_rpm}$" <<<"$manifest" && have_rpm=1 || true
+            if [ "$have_deb" -ne 1 ] || [ "$have_rpm" -ne 1 ]; then
+              echo "GitHub Pages repo incomplete (deb=$have_deb rpm=$have_rpm) — dispatching recovery rebuild"
+              dispatch
+            fi
+            exit 0
+          fi
+          # stability gate: require the release to be >= 3 days old
+          # before tracking it (skip hotfix churn)
+          AGE=$(( ($(date +%s) - $(date -d "$PUBLISHED" +%s)) / 86400 ))
+          echo "release age: ${AGE}d"
+          if [ "$AGE" -lt 3 ]; then
+            echo "release too fresh; waiting"; exit 0
+          fi
+          echo "$LATEST" > rpm/OLLAMA_VERSION
+          git config user.name "flossware-ci"
+          git config user.email "ci@flossware.org"
+          git add rpm/OLLAMA_VERSION
+          git commit -m "Track ollama $LATEST (upstream-check)"
+          git push
+          dispatch
