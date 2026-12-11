@@ -150,11 +150,12 @@ tracked, the version file is committed and pushed, and — because
 pushes made with the repository's `GITHUB_TOKEN` never trigger
 workflows — the check fires a `repository_dispatch` event
 (`upstream-bump`, retried in-job) that makes `rpms.yml` rebuild and
-publish. The up-to-date path also self-heals: if packagecloud is
-missing the build the version file claims, the check re-dispatches a
-recovery rebuild. Scheduled workflows and dispatches run from the
-default branch's copy of the workflow files, so this loop goes live
-when the packaging branch merges to `main`.
+publish. The up-to-date path also self-heals: it probes **both**
+packagecloud repos for the build the version file claims (deb in both
+distros, rpm in the yum repo) and re-dispatches a recovery rebuild if
+either is missing. Scheduled workflows and repository dispatches run
+from the default branch's copy of the workflow files, so this loop
+goes live when the packaging branch merges to `main`.
 
 ## Adding a package
 

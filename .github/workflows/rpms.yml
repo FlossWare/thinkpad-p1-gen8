@@ -10,11 +10,11 @@ name: packages
 #   repository_dispatch "upstream-bump" — fired by upstream-check.yml
 #                after a version bump (pushes made with GITHUB_TOKEN
 #                never trigger workflows, so the bump needs the
-#                dispatch to rebuild); workflow_dispatch /
-#                repository_dispatch run the workflow file from the
-#                DEFAULT BRANCH, so this is live once the branch merges
+#                dispatch to rebuild). repository_dispatch invokes the
+#                workflow file from the DEFAULT BRANCH — the unattended
+#                auto-rebuild loop is live once the branch merges
 #   workflow_dispatch — build + smoke only, never publishes (safe way
-#                to exercise the pipeline on any branch)
+#                to exercise the pipeline on any chosen branch)
 #
 # GitHub secret required: PACKAGECLOUD_TOKEN (push token).
 # RPM signing intentionally skipped (repo metadata is signed by
@@ -23,8 +23,9 @@ name: packages
 on:
   push:
     branches: [rpm-pipeline, main]
-    paths: ['rpm/**', '.github/workflows/rpms.yml']
-    paths-ignore: ['**/*.md']
+    # NOTE: paths + paths-ignore are mutually exclusive in one filter —
+    # use negated globs instead (docs-only pushes never trigger)
+    paths: ['rpm/**', '.github/workflows/rpms.yml', '!**/*.md']
   repository_dispatch:
     types: [upstream-bump]
   workflow_dispatch:
@@ -261,7 +262,7 @@ jobs:
             for attempt in 1 2; do
               code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
                 -w '%{http_code}' -X DELETE \
-                "https://packagecloud.io$1" || echo 000)
+                "https://packagecloud.io$1") || true
               case "$code" in
                 2??|404) return 0 ;;
                 429|5??|000) sleep 10 ;;
@@ -278,7 +279,7 @@ jobs:
                 -w '%{http_code}' \
                 -F "package[distro_version_id]=$1" \
                 -F "package[package_file]=@$2" \
-                "$PC/packages.json" || echo 000)
+                "$PC/packages.json") || true
               case "$code" in
                 2??) return 0 ;;
                 429|5??|000) n=$((n+1)); [ $n -lt 3 ] || { echo "upload -> $code (retries exhausted)"; exit 1; }; sleep 10 ;;
@@ -349,7 +350,7 @@ jobs:
             for attempt in 1 2; do
               code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
                 -w '%{http_code}' -X DELETE \
-                "https://packagecloud.io$1" || echo 000)
+                "https://packagecloud.io$1") || true
               case "$code" in
                 2??|404) return 0 ;;
                 429|5??|000) sleep 10 ;;
@@ -397,7 +398,7 @@ jobs:
                   -w '%{http_code}' \
                   -F "package[distro_version_id]=$dv" \
                   -F "package[package_file]=@$deb" \
-                  "$PC/packages.json" || echo 000)
+                  "$PC/packages.json") || true
                 case "$code" in
                   2??) break ;;
                   429|5??|000) n=$((n+1)); [ $n -lt 3 ] || { echo "upload ($dv) -> $code"; exit 1; }; sleep 10 ;;

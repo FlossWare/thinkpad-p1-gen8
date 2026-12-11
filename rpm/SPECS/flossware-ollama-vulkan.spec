@@ -73,10 +73,11 @@ getent passwd ollama >/dev/null || \
     -s /usr/sbin/nologin -c "Ollama service user" ollama
 
 %post
-if [ "$1" -eq 1 ]; then
-    # fresh install only: create the model store. Upgrades never
-    # touch it — a site-chowned store survives `dnf upgrade` intact
-    # (the %ghost %files entry keeps rpm's hands off it).
+# create the model store only when missing (fresh install, or an
+# upgrade from a package that never created one); an existing store —
+# including a site-chowned one — is never touched (the %ghost %files
+# entry keeps rpm's hands off it)
+if [ ! -d /var/lib/models/ollama ]; then
     mkdir -p /var/lib/models/ollama
     chown ollama:render /var/lib/models/ollama
     chmod 0750 /var/lib/models/ollama

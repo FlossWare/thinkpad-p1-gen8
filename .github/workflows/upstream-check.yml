@@ -57,16 +57,22 @@ jobs:
           echo "packaged=$CURRENT upstream=$LATEST"
           if [ "$CURRENT" = "$LATEST" ] || [ -z "$LATEST" ] || [ "$LATEST" = null ]; then
             echo "up to date"
-            # self-heal: the version file says $CURRENT is built, but
-            # does packagecloud actually have it? (deb release suffix
-            # convention lives in rpms.yml: ${VER}-2 — keep in sync)
-            expected="flossware-ollama-vulkan_${CURRENT}-2_amd64.deb"
-            got=0
-            got=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+            # self-heal: the version file says $CURRENT is built —
+            # does packagecloud actually have it? Probe BOTH repos
+            # (release/path conventions live in rpms.yml: deb is
+            # ${VER}-2, rpm carries ${VER}-2.fc44 — keep in sync)
+            expected_deb="flossware-ollama-vulkan_${CURRENT}-2_amd64.deb"
+            expected_rpm="flossware-ollama-vulkan-${CURRENT}-2.fc44.x86_64.rpm"
+            got_deb=0
+            got_deb=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
               "https://packagecloud.io/api/v1/repos/flossware/apt/packages.json?per_page=100" \
-              | jq --arg n "$expected" '[.[] | select(.filename == $n)] | length') || got=0
-            if [ "$got" -lt 2 ]; then
-              echo "packagecloud missing ${expected} (${got}/2 distro copies) — dispatching recovery rebuild"
+              | jq --arg n "$expected_deb" '[.[] | select(.filename == $n)] | length') || got_deb=0
+            got_rpm=0
+            got_rpm=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "https://packagecloud.io/api/v1/repos/flossware/yum/packages.json?per_page=100" \
+              | jq --arg n "$expected_rpm" '[.[] | select(.filename == $n)] | length') || got_rpm=0
+            if [ "$got_deb" -lt 2 ] || [ "$got_rpm" -lt 1 ]; then
+              echo "packagecloud incomplete: deb ${got_deb}/2, rpm ${got_rpm}/1 — dispatching recovery rebuild"
               dispatch
             fi
             exit 0
