@@ -36,8 +36,10 @@ integrated GPU:
   owned by this package)
 Only the CPU and Vulkan runner libraries are shipped; the ~2.4 GB of
 CUDA runner libraries in the upstream tarball are excluded (this build
-is Vulkan/CPU-only — verified by serving from the pruned tree with the
-Arc iGPU before each release).
+is Vulkan/CPU-only — 0.40.17 verified by serving from the pruned tree
+on the Arc iGPU). Upgrades: the packaged model-store directory
+reverts to ollama:render ownership on upgrade; re-apply site-local
+ownership overrides after upgrading if you use them.
 
 %prep
 %setup -q -T -c -a 0
@@ -80,11 +82,12 @@ getent passwd ollama >/dev/null || \
 
 %files
 %{_prefix}/local/bin/ollama
+%dir %{_prefix}/local/lib/ollama
 %{_prefix}/local/lib/ollama/*
 %{_unitdir}/ollama.service
 %{_unitdir}/ollama.service.d/vulkan.conf
 %{_unitdir}/ollama.service.d/models.conf
-%dir %attr(0755, ollama, render) /var/lib/models/ollama
+%dir %attr(0750, ollama, render) /var/lib/models/ollama
 %{_sysusersdir}/flossware-ollama-vulkan.conf
 
 %changelog

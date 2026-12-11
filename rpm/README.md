@@ -20,11 +20,13 @@ unit. Per package:
     mandatory — Vulkan finds the iGPU but drops it as "integrated"
     without it)
   - `OLLAMA_MODELS=/var/lib/models/ollama` (the model store,
-    created and owned by the package)
+    created and owned by the package, mode 0750; upgrades never
+    re-own a store an administrator deliberately chowned elsewhere)
 - Runtime deps `vulkan-loader` + `mesa-vulkan-drivers` (RPM)
 
-Note: the package **conflicts with the distro `ollama` package** —
-installing it removes that one first.
+Note: the package **conflicts with the distro `ollama` package**.
+`apt` resolves that by removing the distro package; `dnf` aborts the
+transaction and asks for `--allowerasing` to proceed.
 
 The design goal is a stable replacement for the fragile
 `~/.local/bin` install whose hand-set SELinux labels died on
@@ -75,7 +77,9 @@ ollama run qwen3:4b
 
 To run the service as a different user (e.g. fleet machines using
 `sfloess`), drop a local override — package files are never the
-place for site-specific users:
+place for site-specific users. NOTE: RPM upgrades revert the *packaged
+store directory* to `ollama:render`; re-apply a site chown after
+upgrading (deb postinsts leave a site-owned store untouched):
 
 ```sh
 sudo systemctl edit ollama
@@ -96,29 +100,49 @@ merged):
   `fedora/44`, so the build must be `fc44` — `fedora:latest` drifted
   to 45 once and produced mislabeled packages), builds every
   `rpm/SPECS/*.spec` (version + changelog injected from
-  `rpm/OLLAMA_VERSION`)
+  `rpm/OLLAMA_VERSION`; the upstream tarball is downloaded into
+  `SOURCES` first — `rpmbuild` never fetches URL sources)
 - **deb** job: builds `flossware-ollama-vulkan_<VER>-2_amd64.deb`
-  from the same ollama release assets
-- **smoke-rpm / smoke-deb**: install the built artifacts (RPM in a
-  systemd Fedora container, deb directly on the runner, which is not
-  a systemd host) and verify: files exist, the `ollama` user was
-  created, no CUDA libs shipped, and the server answers
-  `/api/version`
-- **publish** (push events only): pushes to packagecloud after
-  deleting any existing copy of the same filename (a version always
-  maps to its newest build) and pruning superseded versions of the
-  package — repo storage stays bounded to roughly one version
+  from the same ollama release assets, with `Depends:` on
+  `libvulkan1`/`mesa-vulkan-drivers`, postinst/prerm/postrm
+  scriptlets, and `--root-owner-group` (archive members are
+  root:root)
+- **smoke-rpm / smoke-deb**: install the *built artifacts* and fail
+  on any gap — files present, `ollama` user created, no CUDA libs,
+  unit + drop-ins landed, service active, `/api/version` answers.
+  smoke-rpm installs into a systemd Fedora container (the base
+  image has no systemd — it is installed and booted in the
+  container); smoke-deb installs on the runner itself (GitHub
+  Linux runners are systemd VMs, so the package's own
+  enable/start from postinst is what comes up — nothing is started
+  by hand, so the assertions attribute to the unit, not a stray
+  process)
+- **publish-rpm / publish-deb**: gated on the smoke jobs — an
+  artifact reaches the public repos only after passing them. Pushes
+  first delete any existing copy of the same filename (a version
+  always maps to its newest build) and prune superseded versions of
+  the package — storage stays bounded to roughly one version
+  (~120 MB/pkg×3 distros; the packagecloud free tier was exhausted
+  by the old ~1 GB full-tree debs). Deletes tolerate only
+  200/404 and fail the step otherwise; the API's per-package
+  `destroy_url` paths are used (responses carry no `id` field)
+- **publish gating**: runs only on push events and
+  repository_dispatch — `workflow_dispatch` builds and smoke-tests
+  but never publishes, so the pipeline can be exercised on any
+  branch before anything reaches the public repos
 - RPMs are unsigned (repo metadata is signed by packagecloud;
   `repo_gpgcheck=1, gpgcheck=0` in the generated repo config)
 
 `.github/workflows/upstream-check.yml`: daily (05:17 UTC) compares
 `rpm/OLLAMA_VERSION` against ollama's latest release. A release must
 be **≥ 3 days old** (stability gate, avoids hotfix churn); when
-tracked, the version file is committed to the default branch, and
-that push rebuilds and republishes via `rpms.yml` (trigger:
-`branches: [rpm-pipeline, main]` + `paths: rpm/**`). Scheduled
-workflows only run from the default branch, so this loop goes live
-when the packaging branch merges to `main`.
+tracked, the version file is committed and pushed, and — because
+pushes made with the repository's `GITHUB_TOKEN` never trigger
+workflows — the check fires a `repository_dispatch` event
+(`upstream-bump`) that makes `rpms.yml` rebuild and publish.
+Scheduled workflows and dispatches run from the default branch's
+copy of the workflow files, so this loop goes live when the
+packaging branch merges to `main`.
 
 ## Adding a package
 

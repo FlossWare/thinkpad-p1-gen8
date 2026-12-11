@@ -35,7 +35,7 @@ jobs:
           LATEST=$(jq -r '.tag_name' <<<"$rel" | sed 's/^v//')
           PUBLISHED=$(jq -r '.published_at' <<<"$rel")
           echo "packaged=$CURRENT upstream=$LATEST"
-          if [ "$CURRENT" = "$LATEST" ] || [ -z "$LATEST" ]; then
+          if [ "$CURRENT" = "$LATEST" ] || [ -z "$LATEST" ] || [ "$LATEST" = null ]; then
             echo "up to date"; exit 0
           fi
           # stability gate: require the release to be >= 3 days old
@@ -51,3 +51,13 @@ jobs:
           git add rpm/OLLAMA_VERSION
           git commit -m "Track ollama $LATEST (upstream-check)"
           git push
+          # pushes made with GITHUB_TOKEN never trigger workflows —
+          # fire the dispatch that makes rpms.yml rebuild and publish
+          # (repository_dispatch/workflow_dispatch are the documented
+          # exceptions to that rule). The workflow file used is the
+          # DEFAULT BRANCH's, so this goes live at merge.
+          curl -sf -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
+            -d '{"event_type":"upstream-bump"}'

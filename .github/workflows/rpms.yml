@@ -1,25 +1,36 @@
 name: packages
 
 # FlossWare package pipeline: build RPM + DEB in clean containers,
-# smoke-test from artifacts, publish to packagecloud.io (public repos
-# flossware/yum + flossware/apt). Zero fleet resources.
+# smoke-test the built artifacts, publish to packagecloud.io — strictly
+# in that order (publish needs the smoke jobs).
 #
-# GitHub secret required: PACKAGECLOUD_TOKEN (push token)
-# RPM signing: intentionally skipped (user, 2026-12-05).
-# Publishing runs ONLY on push events (workflow_dispatch builds and
-# smoke-tests but never publishes) — so the pipeline can be exercised
-# on a branch before anything reaches the public repos.
+# Triggers:
+#   push         on rpm-pipeline/main (paths below) — full run incl.
+#                publish
+#   repository_dispatch "upstream-bump" — fired by upstream-check.yml
+#                after a version bump (pushes made with GITHUB_TOKEN
+#                never trigger workflows, so the bump needs the
+#                dispatch to rebuild); workflow_dispatch /
+#                repository_dispatch run the workflow file from the
+#                DEFAULT BRANCH, so this is live once the branch merges
+#   workflow_dispatch — build + smoke only, never publishes (safe way
+#                to exercise the pipeline on any branch)
 #
-# Triggers cover both the packaging branch and, after it merges, main —
-# the daily upstream-check commits version bumps to the default branch,
-# and those must rebuild and republish. paths: keeps unrelated pushes
-# cheap.
+# GitHub secret required: PACKAGECLOUD_TOKEN (push token).
+# RPM signing intentionally skipped (repo metadata is signed by
+# packagecloud; generated repo config uses repo_gpgcheck=1 gpgcheck=0).
 
 on:
   push:
     branches: [rpm-pipeline, main]
     paths: ['rpm/**', '.github/workflows/rpms.yml']
+  repository_dispatch:
+    types: [upstream-bump]
   workflow_dispatch:
+
+concurrency:
+  group: packages-pipeline
+  cancel-in-progress: false
 
 jobs:
   rpm:
@@ -27,7 +38,7 @@ jobs:
     container: fedora:44
     steps:
       - name: Install build deps
-        run: dnf -y install rpm-build curl git systemd-rpm-macros jq
+        run: dnf -y install rpm-build curl git systemd-rpm-macros
       - uses: actions/checkout@v4
       - name: Build every spec
         run: |
@@ -36,6 +47,11 @@ jobs:
           cp rpm/SPECS/*.spec ~/rpmbuild/SPECS/
           cp rpm/SOURCES/* ~/rpmbuild/SOURCES/
           VER=$(tr -d '[:space:]' < rpm/OLLAMA_VERSION)
+          # rpmbuild never fetches URL Source0s — download the release
+          # tarball into SOURCES and fail hard if the fetch broke
+          curl -sfL "https://github.com/ollama/ollama/releases/download/v$VER/ollama-linux-amd64.tar.zst" \
+            -o ~/rpmbuild/SOURCES/ollama-linux-amd64.tar.zst
+          test -s ~/rpmbuild/SOURCES/ollama-linux-amd64.tar.zst
           DATE=$(date '+%a %b %e %Y')
           for spec in ~/rpmbuild/SPECS/*.spec; do
             # inject the tracked version and a matching changelog entry
@@ -48,44 +64,6 @@ jobs:
         with:
           name: rpms
           path: dist/
-      - name: Publish RPMs to packagecloud
-        if: github.event_name == 'push'
-        env:
-          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
-        run: |
-          set -eu
-          PC=https://packagecloud.io/api/v1/repos/flossware/yum
-          VER=$(tr -d '[:space:]' < rpm/OLLAMA_VERSION)
-          for rpm in dist/*.rpm; do
-            echo "pushing $rpm"
-            # replace-on-push: delete any existing copy of this exact
-            # filename first (a version always maps to its newest build).
-            # NOTE: packages.json objects carry no "id" — the API gives
-            # per-package destroy_url paths instead
-            for url in $(curl -s -u "$PACKAGECLOUD_TOKEN:" \
-                "$PC/packages.json?per_page=100" \
-                | jq -r --arg n "$(basename "$rpm")" \
-                    '.[] | select(.filename == $n) | .destroy_url'); do
-              echo "  deleting existing $url"
-              curl -sf -X DELETE -u "$PACKAGECLOUD_TOKEN:" \
-                "https://packagecloud.io$url" || true
-            done
-            # bounded storage: delete superseded versions of this
-            # package (the repo holds only the tracked version)
-            prefix="flossware-ollama-vulkan-"
-            for url in $(curl -s -u "$PACKAGECLOUD_TOKEN:" \
-                "$PC/packages.json?per_page=100" \
-                | jq -r --arg cur "$(basename "$rpm")" \
-                    '.[] | select((.filename | startswith("'"$prefix"'")) and .filename != $cur) | .destroy_url'); do
-              echo "  pruning superseded $url"
-              curl -sf -X DELETE -u "$PACKAGECLOUD_TOKEN:" \
-                "https://packagecloud.io$url" || true
-            done
-            curl -sf -u "$PACKAGECLOUD_TOKEN:" \
-              -F "package[distro_version_id]=fedora/44" \
-              -F "package[package_file]=@$rpm" \
-              "$PC/packages.json"
-          done
 
   deb:
     runs-on: ubuntu-latest
@@ -100,8 +78,9 @@ jobs:
           DVER=${VER}-2
           PKG=flossware-ollama-vulkan
           D=deb/$PKG/$DVER
+          # DEP17: systemd units live in /usr/lib/systemd/system
           mkdir -p $D/DEBIAN $D/usr/local/bin $D/usr/local/lib/ollama \
-                   $D/lib/systemd/system/ollama.service.d
+                   $D/usr/lib/systemd/system/ollama.service.d
           # straight from the ollama repo's release (exact asset, no
           # URL guessing across versions)
           gh release download "v$VER" --repo ollama/ollama \
@@ -111,14 +90,16 @@ jobs:
           cp -a /tmp/lib/ollama/* $D/usr/local/lib/ollama/
           # Vulkan/CPU-only package: drop the CUDA runner trees (~2.4 GB)
           rm -rf $D/usr/local/lib/ollama/cuda_*
-          cp rpm/SOURCES/ollama.service $D/lib/systemd/system/ollama.service
+          cp rpm/SOURCES/ollama.service $D/usr/lib/systemd/system/ollama.service
           cp rpm/SOURCES/vulkan.conf rpm/SOURCES/models.conf \
-             $D/lib/systemd/system/ollama.service.d/
+             $D/usr/lib/systemd/system/ollama.service.d/
           cat > $D/DEBIAN/control <<EOF
           Package: $PKG
           Version: $DVER
           Architecture: amd64
           Maintainer: Flossy <scot.floess@gmail.com>
+          Depends: libvulkan1, mesa-vulkan-drivers, passwd
+          Recommends: systemd
           Description: Ollama with the Vulkan backend, wired for the ThinkPad P1 Gen 8 Arc iGPU
            Official Vulkan-backend Ollama under /usr/local with a complete
            ollama.service unit (system user ollama) and iGPU systemd
@@ -133,93 +114,88 @@ jobs:
           getent passwd ollama >/dev/null || \
             useradd -r -g render -d /var/lib/models/ollama \
               -s /usr/sbin/nologin ollama
-          mkdir -p /var/lib/models/ollama
-          chown ollama:render /var/lib/models/ollama
-          systemctl daemon-reload || true
-          if [ "$1" = configure ] && [ -z "$2" ]; then
-            # fresh install: enable + start (silently no-op in
-            # containers/tools hosts without systemd)
-            systemctl enable ollama 2>/dev/null || true
-            systemctl start ollama 2>/dev/null || true
+          # create the store on fresh installs; keep site-owned stores
+          # exactly as the admin set them (upgrades never re-own)
+          if [ ! -d /var/lib/models/ollama ]; then
+            mkdir -p /var/lib/models/ollama
+            chown ollama:render /var/lib/models/ollama
+            chmod 0750 /var/lib/models/ollama
+          fi
+          if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            if [ "$1" = configure ]; then
+              if [ -z "$2" ]; then
+                # fresh install: enable + start
+                systemctl enable ollama 2>/dev/null || true
+                systemctl start ollama || true
+              elif systemctl is-active --quiet ollama; then
+                # upgrade: restart the running service under the new
+                # binary so /api/version reflects this package
+                systemctl restart ollama || true
+              fi
+            fi
           fi
           EOF
-          chmod 0755 $D/DEBIAN/postinst
+          cat > $D/DEBIAN/prerm <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+            systemctl stop ollama || true
+          fi
+          EOF
+          cat > $D/DEBIAN/postrm <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+            systemctl disable ollama 2>/dev/null || true
+          fi
+          EOF
+          chmod 0755 $D/DEBIAN/postinst $D/DEBIAN/prerm $D/DEBIAN/postrm
           mkdir -p dist
-          dpkg-deb --build $D dist/${PKG}_${DVER}_amd64.deb
+          # --root-owner-group: archive members must be root:root, not
+          # the CI user (dpkg restores recorded ownership on install)
+          dpkg-deb --root-owner-group --build $D dist/${PKG}_${DVER}_amd64.deb
       - uses: actions/upload-artifact@v4
         with:
           name: debs
           path: dist/
-      - name: Publish debs to packagecloud (flossware/apt)
-        if: github.event_name == 'push'
-        env:
-          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
-        run: |
-          set -eu
-          PC=https://packagecloud.io/api/v1/repos/flossware/apt
-          for deb in dist/*.deb; do
-            name=$(basename "$deb")
-            # replace-on-push: delete every existing copy of this exact
-            # filename (one destroy_url per distro_version) so a version
-            # always maps to its newest build. NOTE: the API gives
-            # per-package destroy_url paths, not ids
-            for url in $(curl -s -u "$PACKAGECLOUD_TOKEN:" \
-                "$PC/packages.json?per_page=100" \
-                | jq -r --arg n "$name" '.[] | select(.filename == $n) | .destroy_url'); do
-              echo "  deleting existing $url"
-              curl -sf -X DELETE -u "$PACKAGECLOUD_TOKEN:" \
-                "https://packagecloud.io$url" || true
-            done
-            # bounded storage: prune superseded versions across distros
-            prefix="flossware-ollama-vulkan_"
-            for url in $(curl -s -u "$PACKAGECLOUD_TOKEN:" \
-                "$PC/packages.json?per_page=100" \
-                | jq -r --arg cur "$name" \
-                    '.[] | select((.filename | startswith("'"$prefix"'")) and .filename != $cur) | .destroy_url'); do
-              echo "  pruning superseded $url"
-              curl -sf -X DELETE -u "$PACKAGECLOUD_TOKEN:" \
-                "https://packagecloud.io$url" || true
-            done
-            for dv in debian/trixie ubuntu/noble; do
-              echo "pushing $deb as $dv"
-              curl -sf -u "$PACKAGECLOUD_TOKEN:" \
-                -F "package[distro_version_id]=$dv" \
-                -F "package[package_file]=@$deb" \
-                "$PC/packages.json"
-            done
-          done
 
   smoke-rpm:
     needs: rpm
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: rpms
           path: dist/
       - name: Install the RPM in a systemd Fedora container and verify
         run: |
+          set -eu
           # fedora:44 ships no systemd — install it and boot as init
           sudo docker run --privileged --rm -d --name smoke \
             fedora:44 bash -c 'dnf -y install systemd curl >/dev/null 2>&1 && exec /sbin/init'
-          # wait for systemd to be up instead of a fixed sleep
+          # wait for systemd to actually come up (no fixed sleeps)
+          st=
           for i in $(seq 1 45); do
             st=$(sudo docker exec smoke systemctl is-system-running 2>/dev/null || true)
-            [ "$st" = running ] || [ "$st" = degraded ] && break
+            { [ "$st" = running ] || [ "$st" = degraded ]; } && break
             sleep 2
           done
+          echo "systemd state: $st"
+          { [ "$st" = running ] || [ "$st" = degraded ]; }
           sudo docker cp dist/. smoke:/tmp/
-          sudo docker exec smoke dnf -y install /tmp/flossware-ollama-vulkan-*.rpm
+          # glob must expand INSIDE the container
+          sudo docker exec smoke bash -c 'dnf -y install /tmp/flossware-ollama-vulkan-*.rpm'
           sudo docker exec smoke rpm -q flossware-ollama-vulkan
           sudo docker exec smoke test -x /usr/local/bin/ollama
           sudo docker exec smoke id ollama
-          # unit + drop-ins landed; service runs
           sudo docker exec smoke test -f /usr/lib/systemd/system/ollama.service
+          sudo docker exec smoke test -f /usr/lib/systemd/system/ollama.service.d/vulkan.conf
+          # CPU+Vulkan only: assert the dir exists AND holds no cuda
+          sudo docker exec smoke bash -c \
+            'test -d /usr/local/lib/ollama && ! ls /usr/local/lib/ollama | grep -q cuda'
           sudo docker exec smoke systemctl start ollama
           sudo docker exec smoke systemctl is-active ollama
-          # CPU+Vulkan only: no CUDA runner libs in the package
-          [ -z "$(sudo docker exec smoke ls /usr/local/lib/ollama | grep cuda)" ]
           sudo docker exec smoke curl --retry 10 --retry-delay 2 \
             --retry-connrefused -sf http://127.0.0.1:11434/api/version
 
@@ -227,22 +203,146 @@ jobs:
     needs: deb
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: debs
           path: dist/
-      - name: Install the deb and verify it runs
-        # github runners are not systemd hosts — test the package by
-        # running the server directly
+      - name: Install the deb and verify the unit serves
+        # ubuntu-latest runners ARE systemd VMs — the postinst-enabled
+        # unit must come up by itself; nothing is started by hand
         run: |
-          sudo dpkg -i dist/flossware-ollama-vulkan_*.deb
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y ./dist/flossware-ollama-vulkan_*.deb
           dpkg -s flossware-ollama-vulkan | grep 'Status: install ok installed'
           test -x /usr/local/bin/ollama
           id ollama
-          test -f /lib/systemd/system/ollama.service
-          # CPU+Vulkan only: no CUDA runner libs in the package
-          [ -z "$(ls /usr/local/lib/ollama | grep cuda)" ]
-          nohup /usr/local/bin/ollama serve >/tmp/ollama.log 2>&1 &
+          test -f /usr/lib/systemd/system/ollama.service
+          test -f /usr/lib/systemd/system/ollama.service.d/vulkan.conf
+          test -f /usr/lib/systemd/system/ollama.service.d/models.conf
+          bash -c 'test -d /usr/local/lib/ollama && ! ls /usr/local/lib/ollama | grep -q cuda'
+          # the package's own enable/start from postinst
+          systemctl is-active ollama
           curl --retry 10 --retry-delay 2 --retry-connrefused \
             -sf http://127.0.0.1:11434/api/version
+
+  publish-rpm:
+    needs: [rpm, smoke-rpm]
+    if: github.event_name == 'push' || github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rpms
+          path: dist/
+      - name: Publish RPMs to packagecloud
+        env:
+          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+        run: |
+          set -eu
+          PC=https://packagecloud.io/api/v1/repos/flossware/yum
+          # packagecloud API notes: objects carry no "id" — each object
+          # has a per-distro destroy_url path. Deletes accept 200/404
+          # only; anything else fails the step (a denied delete must
+          # block the upload, not silently no-op).
+          delete_one() {
+            code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+              -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
+            case "$code" in
+              200|404) ;;
+              5*) sleep 10
+                   code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                     -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
+                   case "$code" in 200|404) ;; *) echo "DELETE $1 -> $code"; exit 1;; esac ;;
+              *) echo "DELETE $1 -> $code"; exit 1 ;;
+            esac
+          }
+          for rpm in dist/*.rpm; do
+            name=$(basename "$rpm")
+            echo "publishing $name"
+            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" "$PC/packages.json?per_page=100")
+            # replace-on-push: any existing copy of this exact filename
+            # goes first — a version always maps to its newest build
+            for url in $(jq -r --arg n "$name" \
+              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing"); do
+              echo "  deleting existing $url"
+              delete_one "$url"
+            done
+            # bounded storage: prune every other version of this package
+            # BEFORE uploading (the first repair push must free the
+            # quota the old ~1GB debs consumed); only the tracked
+            # version survives in the repo
+            for url in $(jq -r --arg cur "$name" \
+              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan-")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing"); do
+              echo "  pruning superseded $url"
+              delete_one "$url"
+            done
+            # upload, retried: a transient failure here must not pass
+            n=0
+            until curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+                -F "package[distro_version_id]=fedora/44" \
+                -F "package[package_file]=@$rpm" \
+                "$PC/packages.json"; do
+              n=$((n+1)); [ $n -lt 3 ] || { echo "upload failed after 3 tries"; exit 1; }
+              sleep 10
+            done
+          done
+
+  publish-deb:
+    needs: [deb, smoke-deb]
+    if: github.event_name == 'push' || github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: debs
+          path: dist/
+      - name: Publish debs to packagecloud (flossware/apt)
+        env:
+          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
+        run: |
+          set -eu
+          PC=https://packagecloud.io/api/v1/repos/flossware/apt
+          delete_one() {
+            code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+              -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
+            case "$code" in
+              200|404) ;;
+              5*) sleep 10
+                   code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                     -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
+                   case "$code" in 200|404) ;; *) echo "DELETE $1 -> $code"; exit 1;; esac ;;
+              *) echo "DELETE $1 -> $code"; exit 1 ;;
+            esac
+          }
+          for deb in dist/*.deb; do
+            name=$(basename "$deb")
+            echo "publishing $name"
+            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" "$PC/packages.json?per_page=100")
+            # replace-on-push: delete every existing copy of this exact
+            # filename (one destroy_url per distro_version)
+            for url in $(jq -r --arg n "$name" \
+              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing"); do
+              echo "  deleting existing $url"
+              delete_one "$url"
+            done
+            # bounded storage: prune superseded versions BEFORE upload
+            # (first repair push frees the quota held by the old
+            # ~1 GB 0.40.17 debs); only the tracked version survives
+            for url in $(jq -r --arg cur "$name" \
+              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan_")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing"); do
+              echo "  pruning superseded $url"
+              delete_one "$url"
+            done
+            for dv in debian/trixie ubuntu/noble; do
+              echo "  pushing as $dv"
+              n=0
+              until curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+                  -F "package[distro_version_id]=$dv" \
+                  -F "package[package_file]=@$deb" \
+                  "$PC/packages.json"; do
+                n=$((n+1)); [ $n -lt 3 ] || { echo "upload failed after 3 tries"; exit 1; }
+                sleep 10
+              done
+            done
+          done
