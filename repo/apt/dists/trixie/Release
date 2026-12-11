@@ -1,20 +1,20 @@
 Architectures: amd64
 Components: main
-Date: Fri, 11 Dec 2026 22:35:04 +0000
+Date: Fri, 11 Dec 2026 22:43:33 +0000
 Suite: trixie
 MD5Sum:
- e59b41e464e0eaf0fbf9158e77a5bff3               90 Release
+ ceb553a21f40f4bfd54c6308e398ba47               90 Release
  f4f0d7b13af948cae7f6c279ce8f58aa              794 main/binary-amd64/Packages
- b1b5cb0b5d63c6e99d494c207688e294              540 main/binary-amd64/Packages.gz
+ 935d222df1c2ca4034a41eeeda6aa46c              540 main/binary-amd64/Packages.gz
 SHA1:
- 1bc0dce8bcfad6f7451705062f9247a13f3b037f               90 Release
+ 6bdcffac4b0ed9364d1f33bba70e71fad76d7d05               90 Release
  d80f078fae61662a8c63ecdf32c98b77259d1527              794 main/binary-amd64/Packages
- dad411519dba42ba32335702f0c54288a61ae526              540 main/binary-amd64/Packages.gz
+ fb772065f41acbe0c5e6d6638452a02a32ffd4d1              540 main/binary-amd64/Packages.gz
 SHA256:
- abaa5536512047009798b37a1599d7e0054ff6215f1bf4b4a6ae80226c836752               90 Release
+ a65633c7f776fdb579f322ba03afeec6b3ee4cf953beb6dc615326d1aa30dd47               90 Release
  62923b29ca5649dba953b93764ee7e7f51be688e569fcef41d9a82744ebbab1c              794 main/binary-amd64/Packages
- 3ca081f98515bdd28d4d0bd1aa4ea35fcaca71037ee2c01ef521b3b501cfc593              540 main/binary-amd64/Packages.gz
+ b0d5ff8b0f3b990c33834532c6ce7b12f1b9dede9b30b969201576ea12663763              540 main/binary-amd64/Packages.gz
 SHA512:
- 9cf39e9edae8019be97cf4a96d068a3732bb27776c7e3ff307f6379464759fc9da7feff62fd4df56b97be42832eeb0ba2890e0b6ad1251e62e5485c0162df783               90 Release
+ d98c2769aab21a2e633877238fb7d0f6f95e1b9cb97405edfdd82a79c8364adf40240d27bf28ad780c3a9d8ee511edef4fe1cb2d4eb2a43208d01349af9c5e48               90 Release
  eef3de4a769559e7850a68adf5df865e805dc86f10f522753b290d9e0268c3a0ead990d0136a74927d17ad1efe57e083bade452945634fc57979bb5485a22079              794 main/binary-amd64/Packages
- b65a69fdfb124506553e64290e62bdf3a64fc59c25873598631c6396e27126f0bfdfc93c5bfb9db08a44db21c83527da814dab01c73fee911fc7ea2c8d6de6bd              540 main/binary-amd64/Packages.gz
+ c47dc5abbdcefcb8e0d2662d0502c2cbb8baf097c728c2ea67757350210e377b45b6d30134f87cac06f481cef0ae97e66d54c3ed585b3f4add5420f1e8dd1caf              540 main/binary-amd64/Packages.gz
