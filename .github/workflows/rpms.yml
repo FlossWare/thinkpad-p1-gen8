@@ -188,9 +188,13 @@ jobs:
           done
           echo "systemd state: $st"
           { [ "$st" = running ] || [ "$st" = degraded ]; }
-          sudo docker cp dist/. smoke:/tmp/
+          # use /var/tmp, NOT /tmp: Fedora's systemd mounts tmpfs on
+          # /tmp, and docker cp writes below the mount (the file would
+          # be invisible inside the container)
+          sudo docker cp dist/. smoke:/var/tmp/
+          sudo docker exec smoke bash -c 'ls -la /var/tmp/*.rpm'
           # glob must expand INSIDE the container
-          sudo docker exec smoke bash -c 'dnf -y install /tmp/flossware-ollama-vulkan-*.rpm'
+          sudo docker exec smoke bash -c 'dnf -y install /var/tmp/flossware-ollama-vulkan-*.rpm'
           sudo docker exec smoke rpm -q flossware-ollama-vulkan
           sudo docker exec smoke test -x /usr/local/bin/ollama
           sudo docker exec smoke id ollama
