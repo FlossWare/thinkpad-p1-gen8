@@ -24,12 +24,16 @@ on:
   push:
     branches: [rpm-pipeline, main]
     paths: ['rpm/**', '.github/workflows/rpms.yml']
+    paths-ignore: ['**/*.md']
   repository_dispatch:
     types: [upstream-bump]
   workflow_dispatch:
 
+# workflow_dispatch (never publishes) gets a unique group so a manual
+# exercise run can never queue-cancel a pending publish; publishing
+# events share the 'publish' group and serialize
 concurrency:
-  group: packages-pipeline
+  group: packages-${{ (github.event_name == 'workflow_dispatch' && github.run_id) || 'publish' }}
   cancel-in-progress: false
 
 jobs:
@@ -191,6 +195,9 @@ jobs:
           sudo docker exec smoke id ollama
           sudo docker exec smoke test -f /usr/lib/systemd/system/ollama.service
           sudo docker exec smoke test -f /usr/lib/systemd/system/ollama.service.d/vulkan.conf
+          sudo docker exec smoke test -f /usr/lib/systemd/system/ollama.service.d/models.conf
+          # fresh install: the package must have created the store
+          [ "$(sudo docker exec smoke stat -c '%U:%G %a' /var/lib/models/ollama)" = 'ollama:render 750' ]
           # CPU+Vulkan only: assert the dir exists AND holds no cuda
           sudo docker exec smoke bash -c \
             'test -d /usr/local/lib/ollama && ! ls /usr/local/lib/ollama | grep -q cuda'
@@ -201,7 +208,7 @@ jobs:
 
   smoke-deb:
     needs: deb
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -227,7 +234,10 @@ jobs:
             -sf http://127.0.0.1:11434/api/version
 
   publish-rpm:
-    needs: [rpm, smoke-rpm]
+    # runs AFTER publish-deb: the packagecloud quota is account-wide,
+    # so the apt repo must prune+upload (frees the old ~1 GB debs)
+    # before the yum repo can rely on headroom
+    needs: [rpm, smoke-rpm, publish-deb]
     if: github.event_name == 'push' || github.event_name == 'repository_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -242,50 +252,81 @@ jobs:
           set -eu
           PC=https://packagecloud.io/api/v1/repos/flossware/yum
           # packagecloud API notes: objects carry no "id" — each object
-          # has a per-distro destroy_url path. Deletes accept 200/404
-          # only; anything else fails the step (a denied delete must
-          # block the upload, not silently no-op).
+          # has a per-distro destroy_url path.
+          # Deletes: any 2xx/404 passes; 429/5xx/transport retried
+          # once; deterministic 4xx fail the step (a denied delete
+          # must block the upload, not silently no-op).
           delete_one() {
-            code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
-              -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
-            case "$code" in
-              200|404) ;;
-              5*) sleep 10
-                   code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
-                     -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
-                   case "$code" in 200|404) ;; *) echo "DELETE $1 -> $code"; exit 1;; esac ;;
-              *) echo "DELETE $1 -> $code"; exit 1 ;;
-            esac
+            local code=""
+            for attempt in 1 2; do
+              code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                -w '%{http_code}' -X DELETE \
+                "https://packagecloud.io$1" || echo 000)
+              case "$code" in
+                2??|404) return 0 ;;
+                429|5??|000) sleep 10 ;;
+                *) echo "DELETE $1 -> $code"; exit 1 ;;
+              esac
+            done
+            echo "DELETE $1 -> $code (retries exhausted)"; exit 1
+          }
+          # Uploads: same classification — never count-based retries
+          upload_one() {
+            local code="" n=0
+            while :; do
+              code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                -w '%{http_code}' \
+                -F "package[distro_version_id]=$1" \
+                -F "package[package_file]=@$2" \
+                "$PC/packages.json" || echo 000)
+              case "$code" in
+                2??) return 0 ;;
+                429|5??|000) n=$((n+1)); [ $n -lt 3 ] || { echo "upload -> $code (retries exhausted)"; exit 1; }; sleep 10 ;;
+                *) echo "upload -> $code"; exit 1 ;;
+              esac
+            done
           }
           for rpm in dist/*.rpm; do
             name=$(basename "$rpm")
             echo "publishing $name"
-            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" "$PC/packages.json?per_page=100")
+            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100") \
+              || { echo "listing fetch failed"; exit 1; }
+            n_pkg=$(jq 'length' <<<"$listing") \
+              || { echo "listing is not JSON"; exit 1; }
+            [ "$n_pkg" -lt 100 ] \
+              || { echo "listing hit the per_page cap — paginate before relying on prune"; exit 1; }
             # replace-on-push: any existing copy of this exact filename
             # goes first — a version always maps to its newest build
-            for url in $(jq -r --arg n "$name" \
-              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing"); do
+            del_same=$(jq -r --arg n "$name" \
+              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing") \
+              || { echo "jq failed on listing"; exit 1; }
+            for url in $del_same; do
               echo "  deleting existing $url"
               delete_one "$url"
             done
-            # bounded storage: prune every other version of this package
-            # BEFORE uploading (the first repair push must free the
-            # quota the old ~1GB debs consumed); only the tracked
-            # version survives in the repo
-            for url in $(jq -r --arg cur "$name" \
-              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan-")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing"); do
+            # bounded storage: prune every other version of this
+            # package BEFORE uploading — the first repair push must
+            # free the quota the old full-tree packages consumed.
+            # Repair runbook: if this job fails between prune and
+            # verified upload, re-run THIS job (same push/dispatch
+            # event); workflow_dispatch deliberately cannot publish.
+            del_old=$(jq -r --arg cur "$name" \
+              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan-")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing") \
+              || { echo "jq failed on listing"; exit 1; }
+            for url in $del_old; do
               echo "  pruning superseded $url"
               delete_one "$url"
             done
-            # upload, retried: a transient failure here must not pass
-            n=0
-            until curl -sf -u "$PACKAGECLOUD_TOKEN:" \
-                -F "package[distro_version_id]=fedora/44" \
-                -F "package[package_file]=@$rpm" \
-                "$PC/packages.json"; do
-              n=$((n+1)); [ $n -lt 3 ] || { echo "upload failed after 3 tries"; exit 1; }
-              sleep 10
-            done
+            upload_one "fedora/44" "$rpm"
+            # verify the upload actually landed (lost response /
+            # silent processing failures must not pass)
+            sleep 5
+            got=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100" \
+              | jq --arg n "$name" '[.[] | select(.filename == $n)] | length')
+            [ "$got" -ge 1 ] || { echo "post-upload verify: $name not found in $PC"; exit 1; }
+            echo "  verified in repo"
           done
 
   publish-deb:
@@ -304,45 +345,72 @@ jobs:
           set -eu
           PC=https://packagecloud.io/api/v1/repos/flossware/apt
           delete_one() {
-            code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
-              -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
-            case "$code" in
-              200|404) ;;
-              5*) sleep 10
-                   code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
-                     -w '%{http_code}' -X DELETE "https://packagecloud.io$1")
-                   case "$code" in 200|404) ;; *) echo "DELETE $1 -> $code"; exit 1;; esac ;;
-              *) echo "DELETE $1 -> $code"; exit 1 ;;
-            esac
+            local code=""
+            for attempt in 1 2; do
+              code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                -w '%{http_code}' -X DELETE \
+                "https://packagecloud.io$1" || echo 000)
+              case "$code" in
+                2??|404) return 0 ;;
+                429|5??|000) sleep 10 ;;
+                *) echo "DELETE $1 -> $code"; exit 1 ;;
+              esac
+            done
+            echo "DELETE $1 -> $code (retries exhausted)"; exit 1
           }
           for deb in dist/*.deb; do
             name=$(basename "$deb")
             echo "publishing $name"
-            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" "$PC/packages.json?per_page=100")
-            # replace-on-push: delete every existing copy of this exact
+            listing=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100") \
+              || { echo "listing fetch failed"; exit 1; }
+            n_pkg=$(jq 'length' <<<"$listing") \
+              || { echo "listing is not JSON"; exit 1; }
+            [ "$n_pkg" -lt 100 ] \
+              || { echo "listing hit the per_page cap — paginate before relying on prune"; exit 1; }
+            # replace-on-push: every existing copy of this exact
             # filename (one destroy_url per distro_version)
-            for url in $(jq -r --arg n "$name" \
-              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing"); do
+            del_same=$(jq -r --arg n "$name" \
+              '.[] | select(.filename == $n) | .destroy_url? // empty' <<<"$listing") \
+              || { echo "jq failed on listing"; exit 1; }
+            for url in $del_same; do
               echo "  deleting existing $url"
               delete_one "$url"
             done
             # bounded storage: prune superseded versions BEFORE upload
-            # (first repair push frees the quota held by the old
-            # ~1 GB 0.40.17 debs); only the tracked version survives
-            for url in $(jq -r --arg cur "$name" \
-              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan_")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing"); do
+            # (quota is account-wide: this frees the ~1 GB the old
+            # 0.40.17 debs hold, unblocking the whole account).
+            # Repair runbook: on failure between prune and verified
+            # upload, re-run THIS job (same push/dispatch event).
+            del_old=$(jq -r --arg cur "$name" \
+              '.[] | select(.filename != null and (.filename | startswith("flossware-ollama-vulkan_")) and .filename != $cur) | .destroy_url? // empty' <<<"$listing") \
+              || { echo "jq failed on listing"; exit 1; }
+            for url in $del_old; do
               echo "  pruning superseded $url"
               delete_one "$url"
             done
             for dv in debian/trixie ubuntu/noble; do
               echo "  pushing as $dv"
-              n=0
-              until curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              code="" n=0
+              while :; do
+                code=$(curl -s -u "$PACKAGECLOUD_TOKEN:" -o /dev/null \
+                  -w '%{http_code}' \
                   -F "package[distro_version_id]=$dv" \
                   -F "package[package_file]=@$deb" \
-                  "$PC/packages.json"; do
-                n=$((n+1)); [ $n -lt 3 ] || { echo "upload failed after 3 tries"; exit 1; }
-                sleep 10
+                  "$PC/packages.json" || echo 000)
+                case "$code" in
+                  2??) break ;;
+                  429|5??|000) n=$((n+1)); [ $n -lt 3 ] || { echo "upload ($dv) -> $code"; exit 1; }; sleep 10 ;;
+                  *) echo "upload ($dv) -> $code"; exit 1 ;;
+                esac
               done
             done
+            # verify BOTH distro copies landed
+            sleep 5
+            got=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "$PC/packages.json?per_page=100" \
+              | jq --arg n "$name" '[.[] | select(.filename == $n)] | length')
+            [ "$got" -ge 2 ] || { echo "post-upload verify: $name found $got/2 distro copies"; exit 1; }
+            echo "  verified in repo (both distros)"
           done
+

@@ -15,6 +15,8 @@ Source5:        sysusers.conf
 BuildArch:      x86_64
 # rpm paths need these macros even for a no-compile build
 BuildRequires:  systemd-rpm-macros
+# %pre useradd fallback
+Requires(pre):  shadow-utils
 # ollama dlopens these at runtime for the Vulkan backend
 Requires:       vulkan-loader
 Requires:       mesa-vulkan-drivers
@@ -37,9 +39,8 @@ integrated GPU:
 Only the CPU and Vulkan runner libraries are shipped; the ~2.4 GB of
 CUDA runner libraries in the upstream tarball are excluded (this build
 is Vulkan/CPU-only — 0.40.17 verified by serving from the pruned tree
-on the Arc iGPU). Upgrades: the packaged model-store directory
-reverts to ollama:render ownership on upgrade; re-apply site-local
-ownership overrides after upgrading if you use them.
+on the Arc iGPU). The model store is created (ollama:render, 0750) on
+fresh install only; upgrades never touch a site-set store.
 
 %prep
 %setup -q -T -c -a 0
@@ -68,10 +69,18 @@ mkdir -p %{buildroot}/var/lib/models/ollama
 # user(ollama) provide from it); this guard covers exotic cases
 getent group render >/dev/null || groupadd -r render
 getent passwd ollama >/dev/null || \
-  useradd -r -g render -d /var/lib/models/ollama \
+  useradd -r -d /var/lib/models/ollama \
     -s /usr/sbin/nologin -c "Ollama service user" ollama
 
 %post
+if [ "$1" -eq 1 ]; then
+    # fresh install only: create the model store. Upgrades never
+    # touch it — a site-chowned store survives `dnf upgrade` intact
+    # (the %ghost %files entry keeps rpm's hands off it).
+    mkdir -p /var/lib/models/ollama
+    chown ollama:render /var/lib/models/ollama
+    chmod 0750 /var/lib/models/ollama
+fi
 %systemd_post ollama.service
 
 %preun
@@ -87,7 +96,7 @@ getent passwd ollama >/dev/null || \
 %{_unitdir}/ollama.service
 %{_unitdir}/ollama.service.d/vulkan.conf
 %{_unitdir}/ollama.service.d/models.conf
-%dir %attr(0750, ollama, render) /var/lib/models/ollama
+%ghost %dir /var/lib/models/ollama
 %{_sysusersdir}/flossware-ollama-vulkan.conf
 
 %changelog

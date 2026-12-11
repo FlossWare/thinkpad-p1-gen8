@@ -11,9 +11,10 @@ unit. Per package:
 
 - The `ollama` binary in `/usr/local/bin`, runner libs in
   `/usr/local/lib/ollama` (**CPU + Vulkan runners only** — the ~2.4 GB
-  of CUDA runner libraries in the upstream release are excluded, which
-  keeps each package ~120 MB and the packagecloud free-tier storage
-  bounded; verified by serving from the pruned tree on the Arc iGPU)
+  of CUDA runner libraries in the upstream release are excluded,
+  keeping the artifacts small (RPM and deb are each ~24 MB compressed,
+  ~116 MB installed) and packagecloud free-tier storage bounded;
+  verified by serving from the pruned tree on the Arc iGPU)
 - `ollama.service` running as a package-created system user `ollama`
   (group `render`), with drop-ins enabling the Arc iGPU:
   - `OLLAMA_VULKAN=1` + `OLLAMA_IGPU_ENABLE=1` (the second flag is
@@ -53,7 +54,9 @@ Fedora 44, `flossware/apt` for Debian trixie + Ubuntu noble).
 
 ## Using the packages
 
-After installing, on a systemd machine:
+After installing, on a systemd machine. The deb's postinst already
+enabled and started the unit on fresh install; the RPM follows
+Fedora's preset policy (not auto-enabled), so on Fedora run:
 
 ```sh
 sudo systemctl enable --now ollama
@@ -77,9 +80,9 @@ ollama run qwen3:4b
 
 To run the service as a different user (e.g. fleet machines using
 `sfloess`), drop a local override — package files are never the
-place for site-specific users. NOTE: RPM upgrades revert the *packaged
-store directory* to `ollama:render`; re-apply a site chown after
-upgrading (deb postinsts leave a site-owned store untouched):
+place for site-specific users. Ownership you set on the store
+survives upgrades on both RPM (`%ghost` store, fresh-install-only
+creation) and deb (postinst only creates the store when absent):
 
 ```sh
 sudo systemctl edit ollama
@@ -117,19 +120,26 @@ merged):
   enable/start from postinst is what comes up — nothing is started
   by hand, so the assertions attribute to the unit, not a stray
   process)
-- **publish-rpm / publish-deb**: gated on the smoke jobs — an
-  artifact reaches the public repos only after passing them. Pushes
-  first delete any existing copy of the same filename (a version
-  always maps to its newest build) and prune superseded versions of
-  the package — storage stays bounded to roughly one version
-  (~120 MB/pkg×3 distros; the packagecloud free tier was exhausted
-  by the old ~1 GB full-tree debs). Deletes tolerate only
-  200/404 and fail the step otherwise; the API's per-package
-  `destroy_url` paths are used (responses carry no `id` field)
+- **publish-deb → publish-rpm** (serialized, in that order — the
+  packagecloud quota is **account-wide**, and the apt repo holds the
+  ~1 GB old debs, so deb must prune+upload first to free space for
+  the rest): gated on the smoke jobs — an artifact reaches the public
+  repos only after passing them. Publish first deletes any existing
+  copy of the same filename (a version always maps to its newest
+  build) and prunes superseded versions of the package — storage
+  stays bounded to roughly one version. Deletes and uploads are
+  classified by HTTP status (transient failures retried,
+  deterministic failures abort); the API's per-package
+  `destroy_url` paths are used (responses carry no `id` field);
+  after upload the job re-lists the repo and verifies the artifact
+  actually landed. **Repair runbook:** if a publish job fails between
+  prune and upload, re-run that job on the same push/dispatch event —
+  `workflow_dispatch` deliberately cannot publish.
 - **publish gating**: runs only on push events and
   repository_dispatch — `workflow_dispatch` builds and smoke-tests
   but never publishes, so the pipeline can be exercised on any
-  branch before anything reaches the public repos
+  branch before anything reaches the public repos (docs-only pushes
+  never trigger the workflow at all)
 - RPMs are unsigned (repo metadata is signed by packagecloud;
   `repo_gpgcheck=1, gpgcheck=0` in the generated repo config)
 
@@ -139,10 +149,12 @@ be **≥ 3 days old** (stability gate, avoids hotfix churn); when
 tracked, the version file is committed and pushed, and — because
 pushes made with the repository's `GITHUB_TOKEN` never trigger
 workflows — the check fires a `repository_dispatch` event
-(`upstream-bump`) that makes `rpms.yml` rebuild and publish.
-Scheduled workflows and dispatches run from the default branch's
-copy of the workflow files, so this loop goes live when the
-packaging branch merges to `main`.
+(`upstream-bump`, retried in-job) that makes `rpms.yml` rebuild and
+publish. The up-to-date path also self-heals: if packagecloud is
+missing the build the version file claims, the check re-dispatches a
+recovery rebuild. Scheduled workflows and dispatches run from the
+default branch's copy of the workflow files, so this loop goes live
+when the packaging branch merges to `main`.
 
 ## Adding a package
 

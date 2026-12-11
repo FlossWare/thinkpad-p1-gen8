@@ -1,14 +1,20 @@
 name: upstream-check
 
 # Daily: compare rpm/OLLAMA_VERSION against ollama's latest release.
-# On a new upstream version, bump the file and push — the push
-# triggers the packages workflow (build + publish), because this
-# workflow lives on the default branch alongside rpms.yml.
+# On a new upstream version: bump the file, commit, push — and fire a
+# repository_dispatch ("upstream-bump"). Pushes made with the
+# repository's GITHUB_TOKEN never trigger workflows, so THE DISPATCH
+# is what makes rpms.yml rebuild and republish, not the push.
 # Single source of truth: rpm/OLLAMA_VERSION.
 #
-# NOTE: GitHub runs scheduled workflows from the DEFAULT BRANCH ONLY.
-# Until this packaging work merges to main, this check is dormant —
-# that is a merge-time property, not a bug to fix here.
+# The up-to-date path also self-heals: if packagecloud is missing the
+# build the version file claims (e.g. a publish job failed after a
+# dispatch was dropped), it re-dispatches so the packages pipeline
+# repairs itself without a human.
+#
+# NOTE: scheduled workflows and dispatches invoke the workflow files
+# from the DEFAULT BRANCH ONLY. Until this packaging work merges to
+# main, this check is dormant — a merge-time property.
 
 on:
   schedule:
@@ -27,8 +33,22 @@ jobs:
       - name: Compare and bump
         env:
           GH_TOKEN: ${{ github.token }}
+          PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
         run: |
           set -euo pipefail
+          POST="https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches"
+          dispatch() {
+            # retried: a dropped dispatch stalls the unattended loop
+            # until a human notices, and nothing else re-fires it
+            n=0
+            until curl -sf -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "$POST" -d '{"event_type":"upstream-bump"}'; do
+              n=$((n+1)); [ $n -lt 3 ] || { echo "dispatch POST failed"; exit 1; }
+              sleep 10
+            done
+          }
           # one fetch reused for both tag and publish date
           rel=$(gh api repos/ollama/ollama/releases/latest)
           CURRENT=$(tr -d '[:space:]' < rpm/OLLAMA_VERSION)
@@ -36,7 +56,20 @@ jobs:
           PUBLISHED=$(jq -r '.published_at' <<<"$rel")
           echo "packaged=$CURRENT upstream=$LATEST"
           if [ "$CURRENT" = "$LATEST" ] || [ -z "$LATEST" ] || [ "$LATEST" = null ]; then
-            echo "up to date"; exit 0
+            echo "up to date"
+            # self-heal: the version file says $CURRENT is built, but
+            # does packagecloud actually have it? (deb release suffix
+            # convention lives in rpms.yml: ${VER}-2 — keep in sync)
+            expected="flossware-ollama-vulkan_${CURRENT}-2_amd64.deb"
+            got=0
+            got=$(curl -sf -u "$PACKAGECLOUD_TOKEN:" \
+              "https://packagecloud.io/api/v1/repos/flossware/apt/packages.json?per_page=100" \
+              | jq --arg n "$expected" '[.[] | select(.filename == $n)] | length') || got=0
+            if [ "$got" -lt 2 ]; then
+              echo "packagecloud missing ${expected} (${got}/2 distro copies) — dispatching recovery rebuild"
+              dispatch
+            fi
+            exit 0
           fi
           # stability gate: require the release to be >= 3 days old
           # before tracking it (skip hotfix churn)
@@ -51,13 +84,4 @@ jobs:
           git add rpm/OLLAMA_VERSION
           git commit -m "Track ollama $LATEST (upstream-check)"
           git push
-          # pushes made with GITHUB_TOKEN never trigger workflows —
-          # fire the dispatch that makes rpms.yml rebuild and publish
-          # (repository_dispatch/workflow_dispatch are the documented
-          # exceptions to that rule). The workflow file used is the
-          # DEFAULT BRANCH's, so this goes live at merge.
-          curl -sf -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
-            -d '{"event_type":"upstream-bump"}'
+          dispatch
