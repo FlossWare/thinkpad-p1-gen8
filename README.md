@@ -184,7 +184,22 @@ Two runtime gotchas discovered during the project (both bite silently):
 | [validation/](validation/) | `validate.py` + raw results (`results/validation-results.json`) |
 | [serving/](serving/) | multi-session serving prototype + benchmark client + raw results |
 | [eval/](eval/) | model measurement campaign: fixtures, eval driver, sweeps, fixture miners, outcome ledger |
+| [rpm/](rpm/) | RPM/DEB packaging of the Vulkan Ollama build, published to packagecloud — install + usage: [rpm/README.md](rpm/README.md) |
 | [hardware/](hardware/) | platform notes for the ThinkPad P1 Gen 8 |
+
+## Packages (installable Ollama build)
+
+The Vulkan Ollama build used on this machine is packaged and published
+for Fedora 44, Debian trixie, and Ubuntu noble:
+
+```sh
+curl -s https://packagecloud.io/install/repositories/flossware/yum/script.rpm.sh | sudo bash
+sudo dnf install flossware-ollama-vulkan
+```
+
+What it ships, deb/apt equivalents, post-install usage (service
+enable, iGPU-offload verification, model store), and the full pipeline
+description: [rpm/README.md](rpm/README.md).
 
 ## Tests and CI
 

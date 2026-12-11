@@ -1,0 +1,14 @@
+[Unit]
+Description=Ollama Service (FlossWare Vulkan build)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/ollama serve
+Environment=HOME=/var/lib/models/ollama
+User=ollama
+Group=render
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
