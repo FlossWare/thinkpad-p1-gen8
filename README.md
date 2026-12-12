@@ -190,16 +190,23 @@ Two runtime gotchas discovered during the project (both bite silently):
 ## Packages (installable Ollama build)
 
 The Vulkan Ollama build used on this machine is packaged and published
-for Fedora 44, Debian trixie, and Ubuntu noble:
+for Fedora 44, Debian trixie, and Ubuntu noble. The **primary channel**
+is GitHub Pages (packagecloud.io mirrors it best-effort):
 
 ```sh
-curl -s https://packagecloud.io/install/repositories/flossware/yum/script.rpm.sh | sudo bash
+sudo tee /etc/yum.repos.d/flossware.repo <<'EOF'
+[flossware]
+name=FlossWare (Vulkan Ollama for the ThinkPad P1 Gen 8)
+baseurl=https://flossware.github.io/thinkpad-p1-gen8/repo/yum/fedora/44/$basearch
+enabled=1
+gpgcheck=0
+EOF
 sudo dnf install flossware-ollama-vulkan
 ```
 
-What it ships, deb/apt equivalents, post-install usage (service
-enable, iGPU-offload verification, model store), and the full pipeline
-description: [rpm/README.md](rpm/README.md).
+Debian/Ubuntu, the packagecloud mirror, post-install usage (service
+enable, iGPU-offload verification, model store), Maven hosting, and the
+full pipeline description: [rpm/README.md](rpm/README.md).
 
 ## Tests and CI
 
